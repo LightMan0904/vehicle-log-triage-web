@@ -27,6 +27,7 @@ import knowledge
 import notify
 import pipeline
 import repo
+import similar
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 STATIC = os.path.join(BASE, 'static')
@@ -1599,6 +1600,22 @@ def get_case(cid: str, request: Request):
     return case
 
 
+@app.get('/api/cases/{cid}/similar')
+def similar_cases(cid: str, request: Request, limit: int = 5):
+    username = require_user(request)
+    case = load_case(cid)
+    require_view(case, username)
+    return {'items': similar.rank(dict(case, id=cid), query_cases(username), limit=limit)}
+
+
+@app.post('/api/similar')
+async def similar_preview(request: Request):
+    username = require_user(request)
+    body = await request.json()
+    probe = {k: body.get(k) or '' for k in ('title', 'symptom', 'project', 'module')}
+    return {'items': similar.rank(probe, query_cases(username), limit=int(body.get('limit') or 5))}
+
+
 @app.get('/api/cases/{cid}/evidence')
 def get_evidence(cid: str, request: Request):
     username = require_user(request)
@@ -1721,7 +1738,7 @@ def health():
         counts = repo.counts()
     except Exception:
         counts = {}
-    return {'ok': True, 'version': '0.5.1', 'storage': 'sqlite',
+    return {'ok': True, 'version': '0.5.2', 'storage': 'sqlite',
             'providers': len(ai.PROVIDERS), 'counts': counts,
             'dingtalk': {'configured': dingtalk.public_config()['configured'],
                          'enabled': dingtalk.public_config()['enabled']},

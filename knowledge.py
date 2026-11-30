@@ -28,6 +28,11 @@ def _terms(text):
     return [t for t in set(words + bigrams) if len(t) >= 2]
 
 
+def terms(text):
+    """Public tokenizer shared with similar-case ranking."""
+    return _terms(text)
+
+
 def snippet(content, terms, width=180):
     content = content or ''
     low = content.lower()

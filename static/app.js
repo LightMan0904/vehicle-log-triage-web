@@ -459,6 +459,8 @@ function renderNew() {
     </div>
     <datalist id="projects"></datalist><datalist id="modules"></datalist>
     <label class="field"><span>现象描述</span><textarea id="f-symptom" placeholder="做了什么 → 预期 → 实际；复现次数；有无成功对照"></textarea></label>
+    <div class="row" style="margin:-4px 0 12px"><button class="mini" id="btn-simcheck">查重：找相似历史案件</button><span class="muted" id="simhint"></span></div>
+    <div id="simbox"></div>
     <label class="field"><span>输出模式（影响 token 消耗）</span></label>
     <div class="row" style="margin:-6px 0 14px">
       <label><input type="radio" name="mode" value="lite" checked> 轻量分析（结论 + 交接单，约 2~4K tokens）</label>
@@ -498,6 +500,33 @@ function renderNew() {
   drop.ondragover = e => { e.preventDefault(); drop.classList.add('over'); };
   drop.ondragleave = () => drop.classList.remove('over');
   drop.ondrop = e => { e.preventDefault(); drop.classList.remove('over'); files = files.concat(Array.from(e.dataTransfer.files)); refresh(); };
+
+  const simcheck = async () => {
+    const probe = {
+      title: document.getElementById('f-title').value.trim(),
+      symptom: document.getElementById('f-symptom').value.trim(),
+      project: document.getElementById('f-project').value.trim(),
+      module: document.getElementById('f-module').value.trim(),
+    };
+    const hint = document.getElementById('simhint');
+    if (!probe.title && !probe.symptom) { hint.textContent = '先填标题或现象'; return; }
+    hint.textContent = '查询中…';
+    try {
+      const r = await api('/api/similar', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(probe),
+      });
+      hint.textContent = r.items.length ? ('发现 ' + r.items.length + ' 个可能相似的历史案件') : '没有找到相似历史案件';
+      document.getElementById('simbox').innerHTML = r.items.map(s =>
+        '<div class="filerow"><span class="tag brand">' + s.similarity + '%</span> '
+        + '<a href="#/case/' + encodeURIComponent(s.id) + '" target="_blank">' + esc(s.title) + '</a>'
+        + ' <span class="muted">' + esc(statusLabel(s.status)) + ' · ' + esc(s.project || '') + '</span></div>').join('');
+    } catch (e) { hint.textContent = ''; toast(e.message); }
+  };
+  document.getElementById('btn-simcheck').onclick = simcheck;
+  document.getElementById('f-symptom').onblur = () => {
+    if (document.getElementById('f-title').value.trim() && document.getElementById('f-symptom').value.trim()) simcheck();
+  };
 
   document.getElementById('btn-submit').onclick = async () => {
     const title = document.getElementById('f-title').value.trim();
@@ -623,6 +652,7 @@ async function renderCase(id) {
 
   <div class="card" id="result"><div class="spinner"></div></div>
   <div class="card"><h2>知识库参考 <a class="muted" style="font-weight:400;font-size:12px" href="#/knowledge">去管理</a></h2>${knHtml}</div>
+  <div class="card"><h2>相似历史案件</h2><div id="similar-box" class="muted">查询中…</div></div>
   <div class="card"><h2>历史分析</h2>${analyses.length ? '<table><thead><tr><th>时间</th><th>模式</th><th>模型</th><th>状态</th><th>结论</th><th></th></tr></thead><tbody>' + anaRows + '</tbody></table>' : '<span class="muted">暂无分析记录</span>'}</div>
   <div class="card"><h2>附件</h2>${files}</div>
   <div class="card"><h2>评论</h2><div id="comments">${comments}</div>
@@ -695,6 +725,16 @@ async function renderCase(id) {
 
   if (c.result) renderResult(c.result, '最新分析');
   else document.getElementById('result').innerHTML = '<div class="muted">还没有分析结果，点右上角「AI 分析」。</div>';
+  api('/api/cases/' + encodeURIComponent(id) + '/similar?limit=5').then(r => {
+    const box = document.getElementById('similar-box');
+    if (!box) return;
+    box.innerHTML = r.items.length
+      ? r.items.map(s => '<div class="filerow"><span class="tag brand">' + s.similarity + '%</span> '
+        + '<a href="#/case/' + encodeURIComponent(s.id) + '">' + esc(s.title) + '</a>'
+        + ' <span class="muted">' + esc(statusLabel(s.status)) + ' · ' + esc(s.grade || '') + ' · ' + esc(s.project || '') + '</span>'
+        + '<span class="grow"></span><span class="muted">' + esc((s.summary || '').slice(0, 70)) + '</span></div>').join('')
+      : '<span class="muted">暂无相似历史案件</span>';
+  }).catch(() => {});
   if (analyzing) startPoll(id);
 }
 
