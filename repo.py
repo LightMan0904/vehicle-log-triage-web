@@ -78,6 +78,23 @@ def init():
             key   TEXT PRIMARY KEY,
             value TEXT
         );
+        CREATE TABLE IF NOT EXISTS audit_logs (
+            id          INTEGER PRIMARY KEY AUTOINCREMENT,
+            actor       TEXT,
+            action      TEXT,
+            target_type TEXT,
+            target_id   TEXT,
+            detail      TEXT,
+            ip          TEXT,
+            created_at  TEXT
+        );
+        CREATE INDEX IF NOT EXISTS idx_audit_created ON audit_logs(created_at);
+        CREATE INDEX IF NOT EXISTS idx_audit_actor   ON audit_logs(actor);
+        CREATE TABLE IF NOT EXISTS project_members (
+            project  TEXT NOT NULL,
+            username TEXT NOT NULL,
+            PRIMARY KEY (project, username)
+        );
         ''')
 
 
@@ -169,7 +186,66 @@ def counts():
             'cases': con.execute('SELECT COUNT(*) FROM cases').fetchone()[0],
             'analyses': con.execute('SELECT COUNT(*) FROM analyses').fetchone()[0],
             'sessions': con.execute('SELECT COUNT(*) FROM sessions').fetchone()[0],
+            'audit': con.execute('SELECT COUNT(*) FROM audit_logs').fetchone()[0],
         }
+
+
+# ---------------- audit ----------------
+def add_audit(actor, action, target_type=None, target_id=None, detail=None, ip=None):
+    with _lock, _conn() as con:
+        con.execute('INSERT INTO audit_logs(actor, action, target_type, target_id, detail, ip, created_at) '
+                    'VALUES(?, ?, ?, ?, ?, ?, ?)',
+                    (actor, action, target_type, target_id, detail, ip, _now()))
+
+
+def list_audit(limit=100, actor=None, action=None):
+    sql = 'SELECT * FROM audit_logs WHERE 1=1'
+    args = []
+    if actor:
+        sql += ' AND actor=?'
+        args.append(actor)
+    if action:
+        sql += ' AND action LIKE ?'
+        args.append('%' + action + '%')
+    sql += ' ORDER BY id DESC LIMIT ?'
+    args.append(max(1, min(500, int(limit))))
+    with _conn() as con:
+        return [dict(r) for r in con.execute(sql, args)]
+
+
+# ---------------- project members ----------------
+def projects_of(username):
+    with _conn() as con:
+        return {r[0] for r in con.execute('SELECT project FROM project_members WHERE username=?', (username,))}
+
+
+def project_members(project):
+    with _conn() as con:
+        return [r[0] for r in con.execute('SELECT username FROM project_members WHERE project=? ORDER BY username', (project,))]
+
+
+def add_project_member(project, username):
+    with _lock, _conn() as con:
+        con.execute('INSERT OR IGNORE INTO project_members(project, username) VALUES(?, ?)', (project, username))
+
+
+def remove_project_member(project, username):
+    with _lock, _conn() as con:
+        con.execute('DELETE FROM project_members WHERE project=? AND username=?', (project, username))
+
+
+def all_project_members():
+    with _conn() as con:
+        out = {}
+        for r in con.execute('SELECT project, username FROM project_members ORDER BY project, username'):
+            out.setdefault(r['project'], []).append(r['username'])
+        return out
+
+
+def project_case_counts():
+    with _conn() as con:
+        return {r[0]: r[1] for r in con.execute(
+            "SELECT project, COUNT(*) FROM cases WHERE project IS NOT NULL AND project!='' GROUP BY project")}
 
 
 # ---------------- analyses ----------------
@@ -213,6 +289,11 @@ def get_session(token):
 def delete_session(token):
     with _lock, _conn() as con:
         con.execute('DELETE FROM sessions WHERE token=?', (token,))
+
+
+def delete_user_sessions(username):
+    with _lock, _conn() as con:
+        con.execute('DELETE FROM sessions WHERE username=?', (username,))
 
 
 def purge_sessions():

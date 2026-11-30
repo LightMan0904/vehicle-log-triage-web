@@ -63,10 +63,16 @@ async function loadCatalog() {
 
 function renderUserBox() {
   const box = document.getElementById('userbox');
+  const navAdmin = document.getElementById('nav-admin');
   if (!box) return;
-  if (!me) { box.innerHTML = ''; return; }
-  box.innerHTML = esc(me.username) + (me.is_admin ? ' <span class="tag brand">管理员</span>' : '')
+  if (!me) {
+    box.innerHTML = '';
+    if (navAdmin) navAdmin.style.display = 'none';
+    return;
+  }
+  box.innerHTML = esc(me.username) + ' <span class="tag brand">' + esc(me.role_label || '') + '</span>'
     + ' <a href="#" id="logout">退出</a>';
+  if (navAdmin) navAdmin.style.display = me.is_admin ? '' : 'none';
   document.getElementById('logout').onclick = async (e) => {
     e.preventDefault();
     await api('/api/auth/logout', { method: 'POST' });
@@ -115,6 +121,7 @@ function route() {
   if (h.startsWith('case/')) return renderCase(decodeURIComponent(h.slice(5)));
   if (h === 'new') return renderNew();
   if (h === 'settings') return renderSettings();
+  if (h === 'admin') return renderAdmin();
   return renderCases();
 }
 
@@ -370,13 +377,16 @@ async function renderCase(id) {
   }).join('');
   const u = c.usage || {};
   const analyzing = !!c.active_analysis || c.status === 'analyzing';
+  const canEdit = !!(me.is_admin || c.owner === me.username);
   const canManual = cat.transitions[c.status] || [];
   const manualTargets = cat.manual_targets.filter(t => canManual.includes(t));
-  const statusSelect = manualTargets.length
-    ? '<select id="f-newstatus">' + manualTargets.map(t => `<option value="${t}">${esc(statusLabel(t))}</option>`).join('') + '</select><button id="btn-status">变更状态</button>'
-    : '<span class="muted">当前状态无可手动变更项</span>';
+  const statusSelect = !canEdit
+    ? '<span class="muted">只读访问</span>'
+    : manualTargets.length
+      ? '<select id="f-newstatus">' + manualTargets.map(t => `<option value="${t}">${esc(statusLabel(t))}</option>`).join('') + '</select><button id="btn-status">变更状态</button>'
+      : '<span class="muted">当前状态无可手动变更项</span>';
   const files = (c.files || []).map(f =>
-    `<div class="filerow"><span>${esc(f.name)}</span><span class="muted">${(f.size / 1024).toFixed(1)} KB · ${esc(f.uploaded_by || '')} ${esc(f.uploaded_at || '')}</span><span class="grow"></span><button class="mini danger" data-del-file="${esc(f.name)}">删除</button></div>`).join('') || '<span class="muted">暂无附件</span>';
+    `<div class="filerow"><span>${esc(f.name)}</span><span class="muted">${(f.size / 1024).toFixed(1)} KB · ${esc(f.uploaded_by || '')} ${esc(f.uploaded_at || '')}</span><span class="grow"></span>${canEdit ? '<button class="mini danger" data-del-file="' + esc(f.name) + '">删除</button>' : ''}</div>`).join('') || '<span class="muted">暂无附件</span>';
   const comments = (c.comments || []).slice().reverse().map(x =>
     `<div class="comment"><b>${esc(x.author)}</b> <span class="muted">${esc(x.at)}</span><p>${esc(x.content)}</p></div>`).join('') || '<span class="muted">暂无评论</span>';
   const events = (c.events || []).slice().reverse().slice(0, 30).map(x =>
@@ -390,11 +400,11 @@ async function renderCase(id) {
       ${statusTag(c.status)}
       ${c.deleted_at ? '<span class="tag err">已删除</span>' : ''}
       <span class="grow"></span>
-      <button id="btn-edit" ${analyzing ? 'disabled' : ''}>编辑</button>
-      ${analyzing ? '<button id="btn-cancel">取消分析</button>' : '<button class="primary" id="btn-ai-lite">AI 分析（轻量）</button><button id="btn-ai-full">AI 分析（完整报告）</button>'}
+      ${canEdit ? '<button id="btn-edit" ' + (analyzing ? 'disabled' : '') + '>编辑</button>' : ''}
+      ${!canEdit ? '' : analyzing ? '<button id="btn-cancel">取消分析</button>' : '<button class="primary" id="btn-ai-lite">AI 分析（轻量）</button><button id="btn-ai-full">AI 分析（完整报告）</button>'}
       <button id="btn-md">导出报告 .md</button>
       <button id="btn-xlsx">导出六字段 .xlsx</button>
-      ${c.deleted_at ? '<button id="btn-restore">恢复</button>' : '<button class="danger" id="btn-delete">删除</button>'}
+      ${!canEdit ? '' : (c.deleted_at ? '<button id="btn-restore">恢复</button>' : '<button class="danger" id="btn-delete">删除</button>')}
     </div>
     <div class="muted" style="margin:8px 0">
       时间 ${esc(c.event_time)}（${c.time_type === 'device' ? '设备时间' : 'PC 时间'}） ·
@@ -405,8 +415,7 @@ async function renderCase(id) {
     ${c.symptom ? '<div class="symptom">' + esc(c.symptom) + '</div>' : ''}
     ${c.error ? '<div class="notice err" style="margin-top:10px">' + esc(c.error) + '</div>' : ''}
     <div class="row" style="margin-top:12px">${statusSelect}
-      <span style="width:12px"></span>
-      <select id="f-assignee2"></select><button id="btn-assign">指派</button>
+      ${canEdit ? '<span style="width:12px"></span><select id="f-assignee2"></select><button id="btn-assign">指派</button>' : ''}
     </div>
     <div id="edit-panel" style="display:none;margin-top:14px"></div>
   </div>
@@ -444,12 +453,13 @@ async function renderCase(id) {
     const sel = document.getElementById('f-assignee2');
     if (sel) sel.innerHTML = users.map(x => `<option value="${esc(x.username)}" ${x.username === c.assignee ? 'selected' : ''}>${esc(x.username)}</option>`).join('');
   }).catch(() => {});
-  document.getElementById('btn-assign').onclick = async () => {
+  document.getElementById('btn-assign') && (document.getElementById('btn-assign').onclick = async () => {
     const sel = document.getElementById('f-assignee2');
     try { await api('/api/cases/' + encodeURIComponent(id) + '/assign', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ assignee: sel.value }) }); toast('已指派'); renderCase(id); }
     catch (e) { toast(e.message); }
-  };
-  document.getElementById('btn-edit').onclick = () => renderEditPanel(c, id);
+  });
+  const editBtn = document.getElementById('btn-edit');
+  if (editBtn) editBtn.onclick = () => renderEditPanel(c, id);
   const btnCancel = document.getElementById('btn-cancel');
   if (btnCancel) btnCancel.onclick = async () => {
     try { await api('/api/cases/' + encodeURIComponent(id) + '/cancel', { method: 'POST' }); toast('已取消'); renderCase(id); }
@@ -748,6 +758,113 @@ async function renderSettings() {
       });
       out.textContent = r.ok ? ('连接正常：' + (r.reply || '')) : ('失败：' + (r.error || ''));
     } catch (e) { out.textContent = '失败：' + e.message; }
+  };
+}
+
+/* ---------------- admin ---------------- */
+async function renderAdmin() {
+  if (!me || !me.is_admin) {
+    app.innerHTML = '<div class="card"><h2>管理</h2><div class="notice err">需要管理员权限。</div></div>';
+    return;
+  }
+  app.innerHTML = '<div class="card"><div class="spinner"></div>加载中…</div>';
+  let users, projects, audit;
+  try {
+    [users, projects, audit] = await Promise.all([
+      api('/api/admin/users'), api('/api/admin/projects'), api('/api/admin/audit?limit=100'),
+    ]);
+  } catch (e) {
+    app.innerHTML = '<div class="notice err">加载失败：' + esc(e.message) + '</div>';
+    return;
+  }
+  const roleLabel = { admin: '管理员', tester: '测试', developer: '开发', viewer: '只读' };
+  const userRows = users.map(u => `
+    <tr>
+      <td>${esc(u.username)}${u.username === me.username ? ' <span class="tag brand">我</span>' : ''}</td>
+      <td><select id="role-${esc(u.username)}">${Object.keys(roleLabel).map(r =>
+        `<option value="${r}" ${r === u.role ? 'selected' : ''}>${roleLabel[r]}</option>`).join('')}</select></td>
+      <td><label><input type="checkbox" id="dis-${esc(u.username)}" ${u.disabled ? 'checked' : ''}> 禁用</label></td>
+      <td class="muted">${esc(u.created_at || '-')}</td>
+      <td><button class="mini" data-save="${esc(u.username)}" ${u.username === me.username ? 'disabled' : ''}>保存</button></td>
+    </tr>`).join('');
+  const projectRows = projects.map(p => `
+    <div class="filerow" style="align-items:flex-start">
+      <div style="min-width:160px"><b>${esc(p.name)}</b><div class="muted">${p.case_count} 个案件</div></div>
+      <div class="grow">
+        ${p.members.map(m => `<span class="tag">${esc(m)} <a href="#" data-rm-user="${esc(m)}" data-rm-proj="${esc(p.name)}" class="rm">×</a></span>`).join(' ') || '<span class="muted">暂无成员</span>'}
+      </div>
+      <div><input id="add-${esc(p.name)}" list="all-users" placeholder="加成员" style="width:110px"><button class="mini" data-add-proj="${esc(p.name)}">添加</button></div>
+    </div>`).join('') || '<span class="muted">暂无项目案件</span>';
+  const auditRows = audit.map(a => `
+    <tr><td class="muted">${esc(a.created_at)}</td><td>${esc(a.actor)}</td><td>${esc(a.action)}</td>
+      <td class="muted">${esc(a.target_type || '')}${a.target_id ? ' / ' + esc(String(a.target_id).slice(0, 24)) : ''}</td>
+      <td class="muted">${esc((a.detail || '').slice(0, 90))}</td></tr>`).join('');
+
+  app.innerHTML = `
+  <div class="card">
+    <h2>用户与角色</h2>
+    <div class="muted" style="margin-bottom:8px">角色：管理员（全部权限）· 测试（自己案件可编辑）· 开发（可见项目案件，只读+评论）· 只读（仅查看）。管理员不能修改自己。</div>
+    <table><thead><tr><th>用户名</th><th style="width:130px">角色</th><th style="width:80px">状态</th><th>创建时间</th><th></th></tr></thead><tbody>${userRows}</tbody></table>
+  </div>
+  <div class="card">
+    <h2>项目成员</h2>
+    <div class="muted" style="margin-bottom:8px">非管理员只能看到「自己负责/被指派」或「所在项目」的案件。项目名来自案件里的「项目」字段。</div>
+    <datalist id="all-users">${users.map(u => '<option value="' + esc(u.username) + '">').join('')}</datalist>
+    ${projectRows}
+  </div>
+  <div class="card">
+    <h2>审计日志（最近 100 条）</h2>
+    <div class="row" style="margin-bottom:8px">
+      <input id="a-actor" placeholder="按操作人过滤" style="width:140px">
+      <input id="a-action" placeholder="按动作过滤，如 login / case_update" style="width:260px">
+      <button id="btn-audit">查询</button>
+    </div>
+    <table><thead><tr><th style="width:150px">时间</th><th style="width:110px">操作人</th><th style="width:170px">动作</th><th style="width:180px">对象</th><th>详情</th></tr></thead><tbody>${auditRows || '<tr><td colspan="5" class="muted">暂无记录</td></tr>'}</tbody></table>
+  </div>`;
+
+  app.querySelectorAll('[data-save]').forEach(b => b.onclick = async () => {
+    const u = b.dataset.save;
+    const role = document.getElementById('role-' + u).value;
+    const disabled = document.getElementById('dis-' + u).checked;
+    try {
+      await api('/api/admin/users/' + encodeURIComponent(u), {
+        method: 'PATCH', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ role, disabled }),
+      });
+      toast('已保存'); renderAdmin();
+    } catch (e) { toast(e.message); }
+  });
+  app.querySelectorAll('[data-add-proj]').forEach(b => b.onclick = async () => {
+    const proj = b.dataset.addProj;
+    const input = document.getElementById('add-' + proj);
+    const username = input.value.trim();
+    if (!username) return;
+    try {
+      await api('/api/admin/projects/' + encodeURIComponent(proj) + '/members', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ username }),
+      });
+      toast('已添加'); renderAdmin();
+    } catch (e) { toast(e.message); }
+  });
+  app.querySelectorAll('[data-rm-user]').forEach(a => a.onclick = async (ev) => {
+    ev.preventDefault();
+    try {
+      await api('/api/admin/projects/' + encodeURIComponent(a.dataset.rmProj) + '/members/' + encodeURIComponent(a.dataset.rmUser), { method: 'DELETE' });
+      toast('已移除'); renderAdmin();
+    } catch (e) { toast(e.message); }
+  });
+  document.getElementById('btn-audit').onclick = async () => {
+    const actor = document.getElementById('a-actor').value.trim();
+    const action = document.getElementById('a-action').value.trim();
+    const qs = new URLSearchParams({ limit: 100 });
+    if (actor) qs.set('actor', actor);
+    if (action) qs.set('action', action);
+    try {
+      const rows = await api('/api/admin/audit?' + qs.toString());
+      const tbody = document.querySelectorAll('table')[2].querySelector('tbody');
+      tbody.innerHTML = rows.map(x => `<tr><td class="muted">${esc(x.created_at)}</td><td>${esc(x.actor)}</td><td>${esc(x.action)}</td><td class="muted">${esc(x.target_type || '')}${x.target_id ? ' / ' + esc(String(x.target_id).slice(0, 24)) : ''}</td><td class="muted">${esc((x.detail || '').slice(0, 90))}</td></tr>`).join('') || '<tr><td colspan="5" class="muted">暂无记录</td></tr>';
+    } catch (e) { toast(e.message); }
   };
 }
 

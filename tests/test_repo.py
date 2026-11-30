@@ -73,8 +73,23 @@ try:
     assert repo.get_case('legacy-1') is None and not repo.list_analyses('legacy-1')
     print('OK  案件删除（级联分析记录）')
 
+    repo.add_audit('alice', 'login', ip='127.0.0.1')
+    repo.add_audit('alice', 'case_update', 'case', 'legacy-1', detail='{"title":"x"}')
+    logs = repo.list_audit(limit=10)
+    assert len(logs) == 2 and logs[0]['action'] == 'case_update'
+    assert len(repo.list_audit(actor='alice')) == 2
+    assert len(repo.list_audit(action='login')) == 1
+    print('OK  审计日志写入/过滤')
+
+    repo.add_project_member('demo', 'alice')
+    assert repo.projects_of('alice') == {'demo'}
+    assert repo.all_project_members().get('demo') == ['alice']
+    repo.remove_project_member('demo', 'alice')
+    assert repo.projects_of('alice') == set()
+    print('OK  项目成员')
+
     counts = repo.counts()
-    assert counts['users'] == 1 and counts['cases'] == 0
+    assert counts['users'] == 1 and counts['cases'] == 0 and counts['audit'] == 2
     print('OK  counts:', counts)
 
     print('\nALL PASSED')

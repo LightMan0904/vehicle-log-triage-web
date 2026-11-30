@@ -49,6 +49,9 @@ STATUS_LABELS = {
     'cancelled': '已取消', 'error': '出错',
 }
 
+ROLE_LABELS = {'admin': '管理员', 'tester': '测试', 'developer': '开发', 'viewer': '只读'}
+ROLES = list(ROLE_LABELS)
+
 # current -> allowed next states. SYSTEM states are set by the server; MANUAL are user-driven.
 TRANSITIONS = {
     'created': ['preprocessed', 'cancelled'],
@@ -108,12 +111,23 @@ def hash_pw(password, salt):
     return hashlib.pbkdf2_hmac('sha256', password.encode(), bytes.fromhex(salt), 120000).hex()
 
 
+def user_role(user):
+    role = (user or {}).get('role')
+    if role in ROLE_LABELS:
+        return role
+    return 'admin' if (user or {}).get('is_admin') else 'tester'
+
+
 def public_user(username, user):
     s = dict(DEFAULT_SETTINGS)
     s.update(user.get('settings') or {})
+    role = user_role(user)
     return {
         'username': username,
-        'is_admin': bool(user.get('is_admin')),
+        'role': role,
+        'role_label': ROLE_LABELS[role],
+        'is_admin': role == 'admin',
+        'disabled': bool(user.get('disabled')),
         'provider': s['provider'],
         'model': s['model'],
         'base_url': s['base_url'],
@@ -125,8 +139,39 @@ def public_user(username, user):
 
 
 def is_admin(username):
-    u = load_users().get(username) or {}
-    return bool(u.get('is_admin'))
+    return user_role(load_users().get(username) or {}) == 'admin'
+
+
+def can_view_case(case, username):
+    if is_admin(username):
+        return True
+    if case.get('owner') == username or case.get('assignee') == username:
+        return True
+    proj = (case.get('project') or '').strip()
+    return bool(proj) and proj in repo.projects_of(username)
+
+
+def can_edit_case(case, username):
+    return is_admin(username) or case.get('owner') == username
+
+
+def require_view(case, username):
+    if not can_view_case(case, username):
+        raise HTTPException(403, '无权访问该案件')
+
+
+def require_edit(case, username):
+    if not can_edit_case(case, username):
+        raise HTTPException(403, '只有案件负责人或管理员可以操作该案件')
+
+
+def audit(request, actor, action, target_type=None, target_id=None, detail=None):
+    try:
+        repo.add_audit(actor=actor, action=action, target_type=target_type, target_id=target_id,
+                       detail=(json.dumps(detail, ensure_ascii=False)[:1000] if detail else None),
+                       ip=(request.client.host if request.client else None))
+    except Exception:
+        pass
 
 
 def set_session(response, username):
@@ -307,15 +352,20 @@ async def register(req: Request):
         raise HTTPException(400, '用户名已存在')
     salt = secrets.token_hex(8)
     first = len(users) == 0
+    role = 'admin' if first else 'tester'
     users[username] = {
         'salt': salt,
         'password': hash_pw(password, salt),
+        'role': role,
         'is_admin': first,
+        'disabled': False,
         'created_at': now_str(),
         'settings': dict(DEFAULT_SETTINGS),
     }
     save_users(users)
-    resp = JSONResponse({'ok': True, 'username': username, 'is_admin': first})
+    audit(req, username, 'register', 'user', username, {'role': role})
+    resp = JSONResponse({'ok': True, 'username': username, 'role': role,
+                         'role_label': ROLE_LABELS[role], 'is_admin': first})
     return set_session(resp, username)
 
 
@@ -327,16 +377,26 @@ async def login(req: Request):
     users = load_users()
     u = users.get(username)
     if not u or hash_pw(password, u.get('salt', '00')) != u.get('password'):
+        audit(req, username or '-', 'login_failed')
         raise HTTPException(401, '用户名或密码错误')
-    resp = JSONResponse({'ok': True, 'username': username, 'is_admin': bool(u.get('is_admin'))})
+    if u.get('disabled'):
+        audit(req, username, 'login_blocked')
+        raise HTTPException(403, '账号已被禁用，请联系管理员')
+    role = user_role(u)
+    audit(req, username, 'login')
+    resp = JSONResponse({'ok': True, 'username': username, 'role': role,
+                         'role_label': ROLE_LABELS[role], 'is_admin': role == 'admin'})
     return set_session(resp, username)
 
 
 @app.post('/api/auth/logout')
 async def logout(req: Request):
     token = req.cookies.get('sid')
+    username = current_user(req)
     if token:
         repo.delete_session(token)
+    if username:
+        audit(req, username, 'logout')
     resp = JSONResponse({'ok': True})
     resp.delete_cookie('sid')
     return resp
@@ -368,6 +428,8 @@ async def save_settings(request: Request):
         s['mock'] = bool(body['mock'])
     users[username]['settings'] = s
     save_users(users)
+    audit(request, username, 'settings_update', 'user', username,
+          {k: v for k, v in body.items() if k in ('provider', 'model', 'base_url', 'mock')})
     return {'ok': True}
 
 
@@ -419,7 +481,90 @@ async def test_model(request: Request):
 def users_list(request: Request):
     require_user(request)
     users = load_users()
-    return [{'username': u, 'is_admin': bool(v.get('is_admin'))} for u, v in sorted(users.items())]
+    return [{'username': u, 'role': user_role(v), 'role_label': ROLE_LABELS[user_role(v)],
+             'disabled': bool(v.get('disabled'))} for u, v in sorted(users.items())
+            if not v.get('disabled')]
+
+
+# ---------------- admin: users / projects / audit ----------------
+def _require_admin(request):
+    username = require_user(request)
+    if not is_admin(username):
+        raise HTTPException(403, '需要管理员权限')
+    return username
+
+
+@app.get('/api/admin/users')
+def admin_users(request: Request):
+    _require_admin(request)
+    users = load_users()
+    return [{'username': u, 'role': user_role(v), 'role_label': ROLE_LABELS[user_role(v)],
+             'disabled': bool(v.get('disabled')), 'created_at': v.get('created_at')}
+            for u, v in sorted(users.items())]
+
+
+@app.patch('/api/admin/users/{target}')
+async def admin_update_user(target: str, request: Request):
+    actor = _require_admin(request)
+    body = await request.json()
+    users = load_users()
+    if target not in users:
+        raise HTTPException(404, '用户不存在')
+    if target == actor:
+        raise HTTPException(400, '不能修改自己的角色或状态')
+    role = body.get('role')
+    disabled = body.get('disabled')
+    if role is not None and role not in ROLE_LABELS:
+        raise HTTPException(400, '非法角色')
+    admins = [n for n, u in users.items() if user_role(u) == 'admin' and not u.get('disabled')]
+    if user_role(users[target]) == 'admin' and len(admins) <= 1 and (role not in (None, 'admin') or disabled):
+        raise HTTPException(400, '至少需要保留一个管理员')
+    if role is not None:
+        users[target]['role'] = role
+        users[target]['is_admin'] = role == 'admin'
+    if disabled is not None:
+        users[target]['disabled'] = bool(disabled)
+        if disabled:
+            repo.delete_user_sessions(target)
+    save_users(users)
+    audit(request, actor, 'admin_user_update', 'user', target,
+          {'role': role, 'disabled': disabled})
+    return {'ok': True}
+
+
+@app.get('/api/admin/projects')
+def admin_projects(request: Request):
+    _require_admin(request)
+    counts = repo.project_case_counts()
+    members = repo.all_project_members()
+    names = sorted(set(counts) | set(members))
+    return [{'name': n, 'case_count': counts.get(n, 0), 'members': members.get(n, [])} for n in names]
+
+
+@app.post('/api/admin/projects/{name}/members')
+async def admin_add_member(name: str, request: Request):
+    actor = _require_admin(request)
+    body = await request.json()
+    member = (body.get('username') or '').strip()
+    if member not in load_users():
+        raise HTTPException(404, '用户不存在')
+    repo.add_project_member(name, member)
+    audit(request, actor, 'project_member_add', 'project', name, {'username': member})
+    return {'ok': True}
+
+
+@app.delete('/api/admin/projects/{name}/members/{member}')
+def admin_remove_member(name: str, member: str, request: Request):
+    actor = _require_admin(request)
+    repo.remove_project_member(name, member)
+    audit(request, actor, 'project_member_remove', 'project', name, {'username': member})
+    return {'ok': True}
+
+
+@app.get('/api/admin/audit')
+def admin_audit(request: Request, limit: int = 100, actor: str = '', action: str = ''):
+    _require_admin(request)
+    return repo.list_audit(limit=limit, actor=actor or None, action=action or None)
 
 
 # ---------------- case query helpers ----------------
@@ -448,6 +593,8 @@ def query_cases(username, q='', project='', module='', status='', grade='', mine
         except Exception:
             continue
         if not c:
+            continue
+        if not is_admin(username) and not can_view_case(c, username):
             continue
         if bool(c.get('deleted_at')) != deleted:
             continue
@@ -571,6 +718,9 @@ def export_cases(request: Request, q: str = '', project: str = '', module: str =
     ws.freeze_panes = 'A2'
     out = os.path.join(DATA, 'cases-export.xlsx')
     wb.save(out)
+    audit(request, username, 'cases_export', 'export', None,
+          {'q': q, 'project': project, 'module': module, 'status': status, 'grade': grade,
+           'mine': mine, 'assigned': assigned, 'rows': len(items)})
     return FileResponse(out, filename='cases-export.xlsx')
 
 
@@ -619,6 +769,7 @@ async def create_case(request: Request):
     }
     add_event(case, username, 'create', title=case['title'])
     save_case(case)
+    audit(request, username, 'case_create', 'case', cid, {'title': case['title'], 'project': case.get('project')})
     return case
 
 
@@ -627,6 +778,7 @@ async def update_case(cid: str, request: Request):
     username = require_user(request)
     body = await request.json()
     case = load_case(cid)
+    require_edit(case, username)
     if case.get('deleted_at'):
         raise HTTPException(400, '案件已删除，请先恢复')
     if case.get('status') == 'analyzing':
@@ -653,7 +805,9 @@ async def update_case(cid: str, request: Request):
         if changed:
             add_event(c, username, 'update', fields=changed)
 
-    return mutate_case(cid, fn)
+    updated = mutate_case(cid, fn)
+    audit(request, username, 'case_update', 'case', cid, {'fields': list(changed)})
+    return updated
 
 
 @app.post('/api/cases/{cid}/assign')
@@ -664,6 +818,7 @@ async def assign_case(cid: str, request: Request):
     if target not in load_users():
         raise HTTPException(400, '指派用户不存在')
     case = load_case(cid)
+    require_edit(case, username)
     if case.get('deleted_at'):
         raise HTTPException(400, '案件已删除')
     if case.get('status') == 'analyzing':
@@ -673,7 +828,9 @@ async def assign_case(cid: str, request: Request):
         old = c.get('assignee')
         c['assignee'] = target
         add_event(c, username, 'assign', assignee=target, previous=old)
-    return mutate_case(cid, fn)
+    result = mutate_case(cid, fn)
+    audit(request, username, 'case_assign', 'case', cid, {'assignee': target})
+    return result
 
 
 @app.delete('/api/cases/{cid}')
@@ -687,9 +844,9 @@ def delete_case(cid: str, request: Request, hard: int = 0):
             cancel_running(cid, username)
         shutil.rmtree(case_dir(cid), ignore_errors=True)
         repo.delete_case(cid)
+        audit(request, username, 'case_delete_hard', 'case', cid)
         return {'ok': True, 'hard': True}
-    if case.get('owner') != username and not is_admin(username):
-        raise HTTPException(403, '只有负责人或管理员可以删除')
+    require_edit(case, username)
     if case.get('deleted_at'):
         return {'ok': True}
     if case.get('status') == 'analyzing':
@@ -700,6 +857,7 @@ def delete_case(cid: str, request: Request, hard: int = 0):
         c['deleted_by'] = username
         add_event(c, username, 'delete')
     mutate_case(cid, fn)
+    audit(request, username, 'case_delete', 'case', cid)
     return {'ok': True}
 
 
@@ -707,16 +865,17 @@ def delete_case(cid: str, request: Request, hard: int = 0):
 def restore_case(cid: str, request: Request):
     username = require_user(request)
     case = load_case(cid)
+    require_edit(case, username)
     if not case.get('deleted_at'):
         return {'ok': True}
-    if case.get('owner') != username and not is_admin(username):
-        raise HTTPException(403, '只有负责人或管理员可以恢复')
 
     def fn(c):
         c['deleted_at'] = None
         c['deleted_by'] = None
         add_event(c, username, 'restore')
-    return mutate_case(cid, fn)
+    restored = mutate_case(cid, fn)
+    audit(request, username, 'case_restore', 'case', cid)
+    return restored
 
 
 @app.post('/api/cases/{cid}/status')
@@ -726,6 +885,7 @@ async def set_status(cid: str, request: Request):
     target = body.get('status')
     reason = (body.get('reason') or '').strip()
     case = load_case(cid)
+    require_edit(case, username)
     if case.get('deleted_at'):
         raise HTTPException(400, '案件已删除')
     if target not in MANUAL_TARGETS:
@@ -742,7 +902,9 @@ async def set_status(cid: str, request: Request):
         c.setdefault('status_history', []).append(
             {'from': cur, 'to': target, 'by': username, 'at': now_str(), 'reason': reason})
         add_event(c, username, 'status', **{'from': cur, 'to': target, 'reason': reason})
-    return mutate_case(cid, fn)
+    updated = mutate_case(cid, fn)
+    audit(request, username, 'case_status', 'case', cid, {'from': cur, 'to': target, 'reason': reason})
+    return updated
 
 
 # ---------------- files ----------------
@@ -750,6 +912,7 @@ async def set_status(cid: str, request: Request):
 async def upload(cid: str, req: Request, name: str):
     username = require_user(req)
     case = load_case(cid)
+    require_edit(case, username)
     if case.get('deleted_at'):
         raise HTTPException(400, '案件已删除')
     if not name or '/' in name or '\\' in name or name in ('.', '..'):
@@ -786,17 +949,18 @@ async def upload(cid: str, req: Request, name: str):
         c['files'].append({'name': name, 'size': total, 'kind': kind,
                            'uploaded_by': username, 'uploaded_at': now_str()})
         add_event(c, username, 'upload', file=name, size=total)
-    return mutate_case(cid, fn)
+    result = mutate_case(cid, fn)
+    audit(req, username, 'file_upload', 'case', cid, {'file': name, 'size': total})
+    return result
 
 
 @app.delete('/api/cases/{cid}/files')
 def delete_file(cid: str, request: Request, name: str):
     username = require_user(request)
     case = load_case(cid)
+    require_edit(case, username)
     if case.get('deleted_at'):
         raise HTTPException(400, '案件已删除')
-    if case.get('owner') != username and not is_admin(username):
-        raise HTTPException(403, '只有负责人或管理员可以删除附件')
     if not any(x['name'] == name for x in case.get('files') or []):
         raise HTTPException(404, '文件不存在')
     raw = os.path.join(case_dir(cid), 'raw', name)
@@ -810,14 +974,18 @@ def delete_file(cid: str, request: Request, name: str):
     def fn(c):
         c['files'] = [x for x in c.get('files') or [] if x['name'] != name]
         add_event(c, username, 'delete_file', file=name)
-    return mutate_case(cid, fn)
+    result = mutate_case(cid, fn)
+    audit(request, username, 'file_delete', 'case', cid, {'file': name})
+    return result
 
 
 # ---------------- comments / events ----------------
 @app.get('/api/cases/{cid}/comments')
 def get_comments(cid: str, request: Request):
-    require_user(request)
-    return load_case(cid).get('comments') or []
+    username = require_user(request)
+    case = load_case(cid)
+    require_view(case, username)
+    return case.get('comments') or []
 
 
 @app.post('/api/cases/{cid}/comments')
@@ -830,6 +998,7 @@ async def add_comment(cid: str, request: Request):
     if len(content) > MAX_COMMENT_LEN:
         raise HTTPException(400, '评论超过 %d 字' % MAX_COMMENT_LEN)
     case = load_case(cid)
+    require_view(case, username)
     if case.get('deleted_at'):
         raise HTTPException(400, '案件已删除')
 
@@ -837,13 +1006,17 @@ async def add_comment(cid: str, request: Request):
         c.setdefault('comments', []).append({
             'id': secrets.token_hex(6), 'author': username, 'content': content, 'at': now_str()})
         add_event(c, username, 'comment', content=content[:80])
-    return mutate_case(cid, fn)
+    result = mutate_case(cid, fn)
+    audit(request, username, 'case_comment', 'case', cid, {'chars': len(content)})
+    return result
 
 
 @app.get('/api/cases/{cid}/events')
 def get_events(cid: str, request: Request):
-    require_user(request)
-    return list(reversed(load_case(cid).get('events') or []))
+    username = require_user(request)
+    case = load_case(cid)
+    require_view(case, username)
+    return list(reversed(case.get('events') or []))
 
 
 # ---------------- preprocess / analysis ----------------
@@ -851,6 +1024,7 @@ def get_events(cid: str, request: Request):
 def preprocess(cid: str, request: Request):
     username = require_user(request)
     case = load_case(cid)
+    require_edit(case, username)
     if case.get('deleted_at'):
         raise HTTPException(400, '案件已删除')
     if case.get('status') == 'analyzing':
@@ -870,7 +1044,10 @@ def preprocess(cid: str, request: Request):
                 {'from': 'preprocessing', 'to': 'preprocessed', 'by': username, 'at': now_str(), 'reason': '预处理完成'})
             add_event(c, username, 'preprocess_done', window=info.get('window'),
                       evidence_chars=info.get('evidence_chars'))
-        return {'ok': True, 'preprocess': mutate_case(cid, done).get('preprocess')}
+        result = mutate_case(cid, done)
+        audit(request, username, 'case_preprocess', 'case', cid,
+              {'window': info.get('window'), 'evidence_chars': info.get('evidence_chars')})
+        return {'ok': True, 'preprocess': result.get('preprocess')}
     except Exception as e:
         def fail(c):
             c['status'] = 'error'
@@ -960,6 +1137,7 @@ def _analyze_worker(cid, settings, aid, started):
 async def analyze(cid: str, request: Request):
     username = require_user(request)
     case = load_case(cid)
+    require_edit(case, username)
     if case.get('deleted_at'):
         raise HTTPException(400, '案件已删除')
     try:
@@ -997,18 +1175,23 @@ async def analyze(cid: str, request: Request):
     mutate_case(cid, fn)
     threading.Thread(target=_analyze_worker, args=(cid, dict(settings), aid, started), daemon=True).start()
     threading.Thread(target=_watchdog, args=(cid, aid, started), daemon=True).start()
+    audit(request, username, 'case_analyze', 'case', cid,
+          {'mode': case.get('output_mode'), 'analysis_id': aid, 'provider': settings.get('provider'),
+           'model': settings.get('model')})
     return {'ok': True, 'status': 'analyzing', 'analysis_id': aid, 'lifecycle': lifecycle}
 
 
 @app.get('/api/cases/{cid}/analyses')
 def get_analyses(cid: str, request: Request):
-    require_user(request)
+    username = require_user(request)
+    require_view(load_case(cid), username)
     return list_analyses(cid)
 
 
 @app.get('/api/cases/{cid}/analyses/{aid}')
 def get_analysis(cid: str, aid: str, request: Request):
-    require_user(request)
+    username = require_user(request)
+    require_view(load_case(cid), username)
     return load_analysis(cid, aid)
 
 
@@ -1016,21 +1199,26 @@ def get_analysis(cid: str, aid: str, request: Request):
 def cancel(cid: str, request: Request):
     username = require_user(request)
     case = load_case(cid)
+    require_edit(case, username)
     if not case.get('active_analysis') and case.get('status') != 'analyzing':
         raise HTTPException(400, '当前不在分析中')
     cancel_running(cid, username)
+    audit(request, username, 'case_analyze_cancel', 'case', cid)
     return {'ok': True}
 
 
 @app.get('/api/cases/{cid}')
 def get_case(cid: str, request: Request):
-    require_user(request)
-    return load_case(cid)
+    username = require_user(request)
+    case = load_case(cid)
+    require_view(case, username)
+    return case
 
 
 @app.get('/api/cases/{cid}/evidence')
 def get_evidence(cid: str, request: Request):
-    require_user(request)
+    username = require_user(request)
+    require_view(load_case(cid), username)
     p = os.path.join(case_dir(cid), 'txt', 'evidence.txt')
     if not os.path.exists(p):
         raise HTTPException(404, 'no evidence')
@@ -1070,8 +1258,9 @@ def _render_report_md(case):
 
 @app.get('/api/cases/{cid}/report')
 def get_report(cid: str, request: Request):
-    require_user(request)
+    username = require_user(request)
     case = load_case(cid)
+    require_view(case, username)
     return PlainTextResponse(_render_report_md(case), media_type='text/markdown; charset=utf-8',
                              headers={'Content-Disposition': 'attachment; filename="report.md"'})
 
@@ -1080,6 +1269,7 @@ def get_report(cid: str, request: Request):
 def get_report_xlsx(cid: str, request: Request):
     username = require_user(request)
     case = load_case(cid)
+    require_view(case, username)
     r = case.get('result') or {}
     six = pipeline.make_six_fields(case, r)
     jp = os.path.join(case_dir(cid), 'txt', 'case.json')
@@ -1147,7 +1337,7 @@ def health():
         counts = repo.counts()
     except Exception:
         counts = {}
-    return {'ok': True, 'version': '0.3.0', 'storage': 'sqlite',
+    return {'ok': True, 'version': '0.3.1', 'storage': 'sqlite',
             'providers': len(ai.PROVIDERS), 'counts': counts}
 
 
