@@ -164,32 +164,53 @@ function route() {
 }
 
 /* ---------------- notifications ---------------- */
+let notifyFilter = '';
+const NOTIFY_LABELS = {
+  assign: '被指派', analysis: '分析完成', analysis_error: '分析失败/超时',
+  status: '状态变更', comment: '新评论',
+};
+
 async function renderNotifications() {
   app.innerHTML = '<div class="card"><div class="spinner"></div>加载中…</div>';
   let d;
-  try { d = await api('/api/notifications?limit=100'); }
-  catch (e) { app.innerHTML = '<div class="notice err">加载失败：' + esc(e.message) + '</div>'; return; }
+  try {
+    const qs = new URLSearchParams({ limit: '100' });
+    if (notifyFilter) qs.set('type', notifyFilter);
+    d = await api('/api/notifications?' + qs.toString());
+  } catch (e) { app.innerHTML = '<div class="notice err">加载失败：' + esc(e.message) + '</div>'; return; }
+  const typeOpts = (d.types || []).map(t =>
+    '<option value="' + t.id + '"' + (t.id === notifyFilter ? ' selected' : '') + '>' + esc(t.label) + '</option>').join('');
   const rows = d.items.map(n => `
     <div class="filerow" style="align-items:flex-start">
       <div style="min-width:150px" class="muted">${esc(n.created_at || '')}</div>
       <div class="grow" style="${n.read ? 'opacity:.6' : ''}">
+        <span class="tag">${esc(NOTIFY_LABELS[n.type] || n.type)}</span>
         <b>${esc(n.title)}</b>${n.read ? '' : ' <span class="tag warn">未读</span>'}
         ${n.body ? '<div class="muted">' + esc(n.body) + '</div>' : ''}
       </div>
-      <div>${n.case_id ? '<button class="mini" data-open="' + esc(n.case_id) + '">打开案件</button>' : ''}</div>
+      <div>${n.read ? '' : '<button class="mini" data-read="' + n.id + '">标为已读</button> '}${n.case_id ? '<button class="mini" data-open="' + esc(n.case_id) + '">打开案件</button>' : ''}</div>
     </div>`).join('') || '<div class="muted">暂无通知</div>';
   app.innerHTML = `
   <div class="card">
     <div class="row"><h2 style="margin:0">通知</h2><span class="muted">未读 ${d.unread} 条</span><span class="grow"></span>
+      <select id="n-type"><option value="">全部类型</option>${typeOpts}</select>
       <button id="btn-read-all" ${d.unread ? '' : 'disabled'}>全部标为已读</button>
       <button onclick="location.hash='#/'">返回案件</button></div>
     <div style="margin-top:12px">${rows}</div>
   </div>
-  <div class="card muted">通知来源：案件被指派、AI 分析完成/失败/超时。管理员可在「管理」页配置钉钉群机器人 Webhook，把通知同步到钉钉群。</div>`;
+  <div class="card muted">通知来源：案件被指派、分析完成/失败/超时、状态变更、新评论。管理员可在「管理」页配置哪些事件发站内信、哪些同步钉钉群机器人。</div>`;
+  document.getElementById('n-type').onchange = (e) => {
+    notifyFilter = e.target.value;
+    renderNotifications();
+  };
   document.getElementById('btn-read-all').onclick = async () => {
     try { await api('/api/notifications/read', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' }); toast('已全部标为已读'); refreshNotifyBadge(); renderNotifications(); }
     catch (e) { toast(e.message); }
   };
+  app.querySelectorAll('[data-read]').forEach(b => b.onclick = async () => {
+    try { await api('/api/notifications/read', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ids: [+b.dataset.read] }) }); refreshNotifyBadge(); renderNotifications(); }
+    catch (e) { toast(e.message); }
+  });
   app.querySelectorAll('[data-open]').forEach(b => b.onclick = async () => {
     location.hash = '#/case/' + encodeURIComponent(b.dataset.open);
   });
@@ -1347,11 +1368,11 @@ async function renderAdmin() {
     return;
   }
   app.innerHTML = '<div class="card"><div class="spinner"></div>加载中…</div>';
-  let users, projects, audit, dd, ng;
+  let users, projects, audit, dd, ng, nr;
   try {
-    [users, projects, audit, dd, ng] = await Promise.all([
+    [users, projects, audit, dd, ng, nr] = await Promise.all([
       api('/api/admin/users'), api('/api/admin/projects'), api('/api/admin/audit?limit=100'),
-      api('/api/admin/dingtalk'), api('/api/admin/notify'),
+      api('/api/admin/dingtalk'), api('/api/admin/notify'), api('/api/admin/notify/rules'),
     ]);
   } catch (e) {
     app.innerHTML = '<div class="notice err">加载失败：' + esc(e.message) + '</div>';
@@ -1404,6 +1425,16 @@ async function renderAdmin() {
       <label class="field"><span>启用</span><label><input type="checkbox" id="ng-enabled" ${ng.enabled ? 'checked' : ''}> 分析完成/失败、案件被指派时推送</label></label>
     </div>
     <div class="row"><button class="primary" id="btn-ng-save">保存</button><button id="btn-ng-test">发送测试消息</button><span class="muted" id="ng-msg"></span></div>
+  </div>
+  <div class="card">
+    <h2>通知规则</h2>
+    <div class="muted" style="margin-bottom:8px">选择哪些事件发站内通知、哪些同步钉钉群机器人（未配置 Webhook 时不会外发）；同一案件同类事件 5 分钟内去重。</div>
+    <table><thead><tr><th>事件</th><th style="width:120px">站内通知</th><th style="width:140px">钉钉 Webhook</th></tr></thead><tbody>
+      ${(nr.events || []).map(e => '<tr><td>' + esc(e.label) + '</td>'
+        + '<td><input type="checkbox" data-rule="inapp:' + e.id + '" ' + (nr.rules.inapp[e.id] ? 'checked' : '') + '></td>'
+        + '<td><input type="checkbox" data-rule="webhook:' + e.id + '" ' + (nr.rules.webhook[e.id] ? 'checked' : '') + '></td></tr>').join('')}
+    </tbody></table>
+    <div class="row"><button class="primary" id="btn-rules-save">保存通知规则</button><span class="muted" id="rules-msg"></span></div>
   </div>
   <div class="card">
     <h2>备份与恢复</h2>
@@ -1508,6 +1539,20 @@ async function renderAdmin() {
       const r = await api('/api/admin/notify/test', { method: 'POST' });
       msg.textContent = r.ok ? '已发送：' + (r.detail || 'ok') : ('失败：' + (r.detail || ''));
     } catch (e) { msg.textContent = '失败：' + e.message; }
+  };
+  document.getElementById('btn-rules-save').onclick = async () => {
+    const body = { inapp: {}, webhook: {} };
+    document.querySelectorAll('[data-rule]').forEach(cb => {
+      const parts = cb.dataset.rule.split(':');
+      body[parts[0]][parts[1]] = cb.checked;
+    });
+    try {
+      await api('/api/admin/notify/rules', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+      });
+      toast('通知规则已保存');
+      renderAdmin();
+    } catch (e) { document.getElementById('rules-msg').textContent = e.message; }
   };
   document.getElementById('btn-backup').onclick = () => window.open('/api/admin/backup', '_blank');
   document.getElementById('btn-restore').onclick = async () => {

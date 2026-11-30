@@ -187,18 +187,70 @@ def audit(request, actor, action, target_type=None, target_id=None, detail=None)
         pass
 
 
+NOTIFY_EVENTS = [
+    {'id': 'assign', 'label': '被指派'},
+    {'id': 'analysis', 'label': '分析完成'},
+    {'id': 'analysis_error', 'label': '分析失败/超时'},
+    {'id': 'status', 'label': '状态变更'},
+    {'id': 'comment', 'label': '新评论'},
+]
+NOTIFY_DEFAULT_RULES = {
+    'inapp': {e['id']: True for e in NOTIFY_EVENTS},
+    'webhook': {'assign': True, 'analysis': True, 'analysis_error': True, 'status': False, 'comment': False},
+}
+
+
+def notify_rules():
+    cfg = repo.get_meta('notify_rules', {}) or {}
+    rules = {'inapp': dict(NOTIFY_DEFAULT_RULES['inapp']),
+             'webhook': dict(NOTIFY_DEFAULT_RULES['webhook'])}
+    if isinstance(cfg, dict):
+        for channel in ('inapp', 'webhook'):
+            src = cfg.get(channel)
+            if isinstance(src, dict):
+                for e in rules[channel]:
+                    if e in src:
+                        rules[channel][e] = bool(src[e])
+    return rules
+
+
 def push_user_notification(username, type_, title, body='', case_id=None):
-    """In-app notification + optional DingTalk webhook (never raises)."""
+    """In-app notification + optional DingTalk webhook, honoring admin rules (never raises)."""
     if not username:
         return
     try:
-        repo.add_notification(username, type_, title, body, case_id)
+        rules = notify_rules()
     except Exception:
-        pass
-    try:
-        notify.send_async('[车载日志问题定位] %s%s' % (title, ('\n' + body) if body else ''))
-    except Exception:
-        pass
+        rules = {'inapp': {type_: True}, 'webhook': {type_: False}}
+    if rules['inapp'].get(type_, True):
+        try:
+            if not repo.notification_recent_exists(username, type_, case_id):
+                repo.add_notification(username, type_, title, body, case_id)
+        except Exception:
+            pass
+    if rules['webhook'].get(type_, False):
+        try:
+            notify.send_async('[车载日志问题定位] %s%s' % (title, ('\n' + body) if body else ''))
+        except Exception:
+            pass
+
+
+def notify_case_status(case, actor, old_status, new_status):
+    for u in case_recipients(case):
+        if u == actor:
+            continue
+        push_user_notification(u, 'status', '案件状态变更：%s' % (case.get('title') or case.get('id')),
+                               '%s → %s（%s）' % (STATUS_LABELS.get(old_status, old_status),
+                                                 STATUS_LABELS.get(new_status, new_status), actor),
+                               case.get('id'))
+
+
+def notify_case_comment(case, actor, content):
+    for u in case_recipients(case):
+        if u == actor:
+            continue
+        push_user_notification(u, 'comment', '案件有新评论：%s' % (case.get('title') or case.get('id')),
+                               '%s：%s' % (actor, content[:80]), case.get('id'))
 
 
 def case_recipients(case):
@@ -591,10 +643,12 @@ def users_list(request: Request):
 
 # ---------------- notifications (per user) ----------------
 @app.get('/api/notifications')
-def notifications(request: Request, unread: int = 0, limit: int = 50):
+def notifications(request: Request, unread: int = 0, limit: int = 50, type: str = ''):
     username = require_user(request)
-    return {'items': repo.list_notifications(username, unread_only=bool(unread), limit=limit),
-            'unread': repo.unread_count(username)}
+    return {'items': repo.list_notifications(username, unread_only=bool(unread), limit=limit,
+                                             type_=type or None),
+            'unread': repo.unread_count(username),
+            'types': NOTIFY_EVENTS}
 
 
 @app.post('/api/notifications/read')
@@ -995,6 +1049,28 @@ def admin_test_notify(request: Request):
         raise HTTPException(400, '未配置 Webhook 地址')
     ok, detail = notify.send(dict(cfg, enabled=True), '【车载日志问题定位】测试消息')
     return {'ok': ok, 'detail': detail}
+
+
+@app.get('/api/admin/notify/rules')
+def admin_get_notify_rules(request: Request):
+    _require_admin(request)
+    return {'rules': notify_rules(), 'events': NOTIFY_EVENTS}
+
+
+@app.post('/api/admin/notify/rules')
+async def admin_set_notify_rules(request: Request):
+    actor = _require_admin(request)
+    body = await request.json()
+    rules = notify_rules()
+    for channel in ('inapp', 'webhook'):
+        src = body.get(channel)
+        if isinstance(src, dict):
+            for e in rules[channel]:
+                if e in src:
+                    rules[channel][e] = bool(src[e])
+    repo.set_meta('notify_rules', rules)
+    audit(request, actor, 'admin_notify_rules', 'config', 'notify', rules)
+    return {'ok': True, 'rules': rules, 'events': NOTIFY_EVENTS}
 
 
 # ---------------- admin: backup / restore ----------------
@@ -1432,6 +1508,7 @@ async def set_status(cid: str, request: Request):
         add_event(c, username, 'status', **{'from': cur, 'to': target, 'reason': reason})
     updated = mutate_case(cid, fn)
     audit(request, username, 'case_status', 'case', cid, {'from': cur, 'to': target, 'reason': reason})
+    notify_case_status(updated, username, cur, target)
     return updated
 
 
@@ -1613,6 +1690,7 @@ async def add_comment(cid: str, request: Request):
         add_event(c, username, 'comment', content=content[:80])
     result = mutate_case(cid, fn)
     audit(request, username, 'case_comment', 'case', cid, {'chars': len(content)})
+    notify_case_comment(result, username, content)
     return result
 
 
@@ -2323,9 +2401,10 @@ async def batch_status(request: Request):
                     {'from': cur, 'to': target, 'by': username, 'at': now_str(), 'reason': reason})
                 add_event(c, username, 'status', **{'from': cur, 'to': target, 'reason': reason})
 
-            mutate_case(cid, fn)
+            updated = mutate_case(cid, fn)
             audit(request, username, 'case_status', 'case', cid,
                   {'from': cur, 'to': target, 'batch': True})
+            notify_case_status(updated, username, cur, target)
             results.append({'id': cid, 'ok': True})
         except HTTPException as e:
             results.append({'id': cid, 'ok': False, 'error': e.detail})
@@ -2390,7 +2469,7 @@ def health():
         counts = repo.counts()
     except Exception:
         counts = {}
-    return {'ok': True, 'version': '0.9.2', 'storage': 'sqlite',
+    return {'ok': True, 'version': '0.9.3', 'storage': 'sqlite',
             'providers': len(ai.PROVIDERS), 'counts': counts,
             'dingtalk': {'configured': dingtalk.public_config()['configured'],
                          'enabled': dingtalk.public_config()['enabled']},

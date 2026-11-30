@@ -308,15 +308,28 @@ def add_notification(username, type_, title, body=None, case_id=None):
         return cur.lastrowid
 
 
-def list_notifications(username, unread_only=False, limit=50):
+def list_notifications(username, unread_only=False, limit=50, type_=None):
     sql = 'SELECT * FROM notifications WHERE username=?'
     args = [username]
     if unread_only:
         sql += ' AND read=0'
+    if type_:
+        sql += ' AND type=?'
+        args.append(type_)
     sql += ' ORDER BY id DESC LIMIT ?'
     args.append(max(1, min(200, int(limit))))
     with _conn() as con:
         return [dict(r) for r in con.execute(sql, args)]
+
+
+def notification_recent_exists(username, type_, case_id=None, minutes=5):
+    cutoff = time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(time.time() - minutes * 60))
+    with _conn() as con:
+        row = con.execute(
+            "SELECT 1 FROM notifications WHERE username=? AND type=? "
+            "AND COALESCE(case_id,'')=COALESCE(?,'') AND created_at>=? LIMIT 1",
+            (username, type_, case_id, cutoff)).fetchone()
+        return bool(row)
 
 
 def unread_count(username):
