@@ -988,8 +988,28 @@ async def admin_restore(request: Request, confirm: str = ''):
 
 
 # ---------------- case query helpers ----------------
+def effective_result(case):
+    """AI result merged with the manual (human-edited) overrides, if any."""
+    result = json.loads(json.dumps(case.get('result') or {}))
+    manual = case.get('manual_result') or {}
+    if not manual:
+        return result
+    b = result.setdefault('boundary', {})
+    if manual.get('conclusion'):
+        b['conclusion'] = manual['conclusion']
+    if manual.get('suspected_mechanism') is not None:
+        result['suspected_mechanism'] = manual['suspected_mechanism']
+    if manual.get('handoff') is not None:
+        result['handoff'] = manual['handoff']
+    if manual.get('next_steps'):
+        result['next_steps'] = [x.strip() for x in re.split(r'[\r\n]+', manual['next_steps']) if x.strip()]
+    result['_manual'] = {'edited_by': manual.get('edited_by'), 'edited_at': manual.get('edited_at')}
+    return result
+
+
 def case_brief(c):
     u = c.get('usage') or {}
+    r = effective_result(c)
     return {
         'id': c.get('id'), 'title': c.get('title'), 'event_time': c.get('event_time'),
         'time_type': c.get('time_type'), 'project': c.get('project'), 'module': c.get('module'),
@@ -999,11 +1019,11 @@ def case_brief(c):
         'created_at': c.get('created_at'), 'updated_at': c.get('updated_at'),
         'deleted_at': c.get('deleted_at'), 'version': c.get('version'),
         'merged_into': c.get('merged_into') or None,
+        'has_manual_result': bool(c.get('manual_result')),
         'links': list(c.get('links') or []),
         'merged_from': list(c.get('merged_from') or []),
         'tokens_in': u.get('prompt_tokens', 0), 'tokens_out': u.get('completion_tokens', 0),
-        'summary': ((c.get('result') or {}).get('boundary') or {}).get('conclusion')
-                   or (c.get('result') or {}).get('summary', ''),
+        'summary': (r.get('boundary') or {}).get('conclusion') or r.get('summary', ''),
     }
 
 
@@ -1685,6 +1705,65 @@ def get_case(cid: str, request: Request):
     return case
 
 
+# ---------------- manual result editing ----------------
+@app.patch('/api/cases/{cid}/result')
+async def edit_result(cid: str, request: Request):
+    username = require_user(request)
+    case = load_case(cid)
+    require_edit(case, username)
+    if case.get('deleted_at'):
+        raise HTTPException(400, '案件已删除')
+    if not case.get('result'):
+        raise HTTPException(400, '还没有分析结果，无法改稿')
+    body = await request.json()
+    fields = {}
+    for k in ('conclusion', 'suspected_mechanism', 'handoff'):
+        if k in body and body[k] is not None:
+            fields[k] = str(body[k]).strip()
+    if 'next_steps' in body:
+        v = body['next_steps']
+        if isinstance(v, list):
+            v = '\n'.join(str(x) for x in v)
+        fields['next_steps'] = str(v or '').strip()
+    for k in ('conclusion', 'suspected_mechanism', 'handoff'):
+        if k in fields and len(fields[k]) > 8000:
+            raise HTTPException(400, '%s 超过 8000 字' % k)
+
+    def fn(c):
+        c['manual_result'] = dict(fields, edited_by=username, edited_at=now_str())
+        add_event(c, username, 'result_edit')
+
+    mutate_case(cid, fn)
+    audit(request, username, 'case_result_edit', 'case', cid,
+          {'fields': list(fields), 'chars': sum(len(v) for v in fields.values())})
+    return {'ok': True, 'manual_result': load_case(cid).get('manual_result')}
+
+
+@app.delete('/api/cases/{cid}/result/manual')
+def revert_result(cid: str, request: Request):
+    username = require_user(request)
+    case = load_case(cid)
+    require_edit(case, username)
+    if not case.get('manual_result'):
+        return {'ok': True}
+
+    def fn(c):
+        c['manual_result'] = None
+        add_event(c, username, 'result_revert')
+
+    mutate_case(cid, fn)
+    audit(request, username, 'case_result_revert', 'case', cid)
+    return {'ok': True}
+
+
+@app.get('/api/cases/{cid}/result')
+def get_effective_result(cid: str, request: Request):
+    username = require_user(request)
+    case = load_case(cid)
+    require_view(case, username)
+    return effective_result(case)
+
+
 @app.get('/api/cases/{cid}/similar')
 def similar_cases(cid: str, request: Request, limit: int = 5):
     username = require_user(request)
@@ -1824,16 +1903,20 @@ def get_evidence(cid: str, request: Request):
 
 # ---------------- reports ----------------
 def _render_report_md(case):
-    r = case.get('result') or {}
-    if r.get('report_md'):
+    r = effective_result(case)
+    manual = r.get('_manual')
+    if r.get('report_md') and not manual:
         return r['report_md']
     b = r.get('boundary') or {}
+    source = ('人工改稿（%s @ %s）' % (manual.get('edited_by') or '-', manual.get('edited_at') or '-')
+              if manual else 'AI 草稿')
     lines = ['# 测试问题分析报告：%s' % case.get('title', ''), '',
              '- 时间：%s（%s）' % (case.get('event_time', ''), case.get('time_type', 'pc')),
              '- 项目/模块：%s / %s' % (case.get('project', '-'), case.get('module', '-')),
              '- 版本：%s' % case.get('version_text', case.get('version', '-')),
              '- 分级：%s' % case.get('grade', 'P1'),
-             '- 状态：%s' % STATUS_LABELS.get(case.get('status'), case.get('status')), '',
+             '- 状态：%s' % STATUS_LABELS.get(case.get('status'), case.get('status')),
+             '- 结果来源：%s' % source, '',
              '## 结论',
              '%s（层：%s，侧：%s，置信度：%s）' % (b.get('conclusion') or r.get('summary', ''),
                                               b.get('layer', '-'), b.get('side', '-'), b.get('confidence', '-')),
@@ -1867,7 +1950,7 @@ def get_report_xlsx(cid: str, request: Request):
     username = require_user(request)
     case = load_case(cid)
     require_view(case, username)
-    r = case.get('result') or {}
+    r = effective_result(case)
     six = pipeline.make_six_fields(case, r)
     jp = os.path.join(case_dir(cid), 'txt', 'case.json')
     save_json(jp, {'sheet': '工作中印象深刻的问题', 'cases': [six]})
@@ -1886,7 +1969,7 @@ DEFECT_HEADERS = ['标题', '项目', '模块', '设备版本', '问题时间', 
 
 
 def defect_row(case):
-    r = case.get('result') or {}
+    r = effective_result(case)
     b = r.get('boundary') or {}
     layers = '；'.join('%s：%s' % (x.get('layer') or '', x.get('verdict') or '')
                       for x in r.get('layers') or [])
@@ -2087,7 +2170,7 @@ def health():
         counts = repo.counts()
     except Exception:
         counts = {}
-    return {'ok': True, 'version': '0.7.1', 'storage': 'sqlite',
+    return {'ok': True, 'version': '0.8.0', 'storage': 'sqlite',
             'providers': len(ai.PROVIDERS), 'counts': counts,
             'dingtalk': {'configured': dingtalk.public_config()['configured'],
                          'enabled': dingtalk.public_config()['enabled']},

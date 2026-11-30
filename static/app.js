@@ -16,6 +16,7 @@ const EVENT_LABELS = {
   analyze_timeout: '分析超时', analyze_cancel: '取消分析', analyze_interrupted: '分析中断',
   link_add: '关联案件', link_remove: '取消关联', merge_in: '合并入本案',
   merged: '已合并', unmerge: '取消合并', unmerged: '取消合并',
+  result_edit: '人工改稿', result_revert: '回退 AI 原稿',
 };
 
 function esc(s) {
@@ -721,6 +722,7 @@ async function renderCase(id) {
   </div></div>
 
   <div class="card" id="result"><div class="spinner"></div></div>
+  <div class="card" id="manual-box" style="display:none"></div>
   <div class="card"><h2>知识库参考 <a class="muted" style="font-weight:400;font-size:12px" href="#/knowledge">去管理</a></h2>${knHtml}</div>
   <div class="card"><h2>相似历史案件</h2><div id="similar-box" class="muted">查询中…</div></div>
   <div class="card">
@@ -843,8 +845,52 @@ async function renderCase(id) {
     catch (e) { toast(e.message); }
   };
 
-  if (c.result) renderResult(c.result, '最新分析');
-  else document.getElementById('result').innerHTML = '<div class="muted">还没有分析结果，点右上角「AI 分析」。</div>';
+  const effResult = c.result ? effectiveResult(c) : null;
+  if (effResult) {
+    renderResult(effResult, c.manual_result ? '最新分析（人工改稿）' : '最新分析');
+    const manualBox = document.getElementById('manual-box');
+    if (manualBox && canEdit) {
+      const b = effResult.boundary || {};
+      const nextText = (effResult.next_steps || []).join('\n');
+      const edited = c.manual_result;
+      manualBox.style.display = 'block';
+      manualBox.innerHTML = '<h2>人工定稿 ' + (edited ? '<span class="tag ok">已改稿</span>' : '<span class="tag">AI 草稿</span>') + '</h2>'
+        + '<div class="muted" style="margin-bottom:8px">导出报告 / 缺陷单 / 六字段优先使用人工定稿版本；' +
+        (edited ? ('上次改稿：' + esc(edited.edited_by || '-') + ' @ ' + esc(edited.edited_at || '-')) : '当前显示 AI 原稿') + '</div>'
+        + '<label class="field"><span>定界结论</span><textarea id="m-conclusion" style="min-height:70px">' + esc(b.conclusion || '') + '</textarea></label>'
+        + '<label class="field"><span>疑似机制（待开发确认）</span><textarea id="m-mech" style="min-height:60px">' + esc(effResult.suspected_mechanism || '') + '</textarea></label>'
+        + '<label class="field"><span>交接单</span><textarea id="m-handoff" style="min-height:70px">' + esc(effResult.handoff || '') + '</textarea></label>'
+        + '<label class="field"><span>下一步（每行一条）</span><textarea id="m-next" style="min-height:60px">' + esc(nextText) + '</textarea></label>'
+        + '<div class="row"><button class="primary" id="btn-m-save">保存人工定稿</button>'
+        + (edited ? '<button id="btn-m-revert">回退 AI 原稿</button>' : '')
+        + '<span class="muted" id="m-msg"></span></div>';
+      document.getElementById('btn-m-save').onclick = async () => {
+        const msg = document.getElementById('m-msg');
+        msg.textContent = '保存中…';
+        try {
+          await api('/api/cases/' + encodeURIComponent(id) + '/result', {
+            method: 'PATCH', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              conclusion: document.getElementById('m-conclusion').value,
+              suspected_mechanism: document.getElementById('m-mech').value,
+              handoff: document.getElementById('m-handoff').value,
+              next_steps: document.getElementById('m-next').value,
+            }),
+          });
+          toast('人工定稿已保存');
+          renderCase(id);
+        } catch (e) { msg.textContent = e.message; }
+      };
+      const rev = document.getElementById('btn-m-revert');
+      if (rev) rev.onclick = async () => {
+        if (!confirm('回退到 AI 原稿？')) return;
+        try { await api('/api/cases/' + encodeURIComponent(id) + '/result/manual', { method: 'DELETE' }); toast('已回退 AI 原稿'); renderCase(id); }
+        catch (e) { toast(e.message); }
+      };
+    }
+  } else {
+    document.getElementById('result').innerHTML = '<div class="muted">还没有分析结果，点右上角「AI 分析」。</div>';
+  }
   api('/api/cases/' + encodeURIComponent(id) + '/similar?limit=5').then(r => {
     const box = document.getElementById('similar-box');
     if (!box) return;
@@ -923,6 +969,19 @@ function startPoll(id) {
 }
 
 /* ---------------- result render ---------------- */
+function effectiveResult(c) {
+  const r = JSON.parse(JSON.stringify(c.result || {}));
+  const m = c.manual_result;
+  if (!m) return r;
+  r.boundary = r.boundary || {};
+  if (m.conclusion) r.boundary.conclusion = m.conclusion;
+  if (m.suspected_mechanism != null) r.suspected_mechanism = m.suspected_mechanism;
+  if (m.handoff != null) r.handoff = m.handoff;
+  if (m.next_steps) r.next_steps = String(m.next_steps).split(/\r?\n/).map(x => x.trim()).filter(Boolean);
+  r._manual = { edited_by: m.edited_by, edited_at: m.edited_at };
+  return r;
+}
+
 function renderResult(r, title) {
   const box = document.getElementById('result');
   if (!box) return;
