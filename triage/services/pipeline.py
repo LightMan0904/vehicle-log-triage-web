@@ -6,18 +6,25 @@ import os
 import re
 import subprocess
 import sys
+import time
 from datetime import datetime
 
+from triage import timeutil
 from triage.services import ai
 
 # Hard-coded budgets (removed from the settings UI on purpose)
-WINDOW_BEFORE_MIN = 2
-WINDOW_AFTER_MIN = 6
-DEVICE_EXTRA_MIN = 10
+WINDOW_BEFORE_MIN = timeutil.WINDOW_BEFORE_MIN
+WINDOW_AFTER_MIN = timeutil.WINDOW_AFTER_MIN
+DEVICE_EXTRA_MIN = timeutil.DEVICE_EXTRA_MIN
 MAX_EVIDENCE_CHARS = 16000
 MAX_TOKENS_LITE = 1300
 MAX_TOKENS_FULL = 2600
 ANALYZE_TIMEOUT_SEC = 240
+ANALYZE_MIN_RETRY_SEC = 45
+
+
+class PreprocessError(RuntimeError):
+    """User-fixable preprocessing problem (bad event time, no logs in window...)."""
 
 SKILL_RULES = """你是资深车载终端/智慧屏测试工程师的辅助分析助手。必须遵守：
 1. 测试只做“定界”，不做“定因”：代码级根因只能写“疑似/待开发确认”，不得替开发下结论。
@@ -88,34 +95,27 @@ def slice_text_file(path, start_s, end_s, limit=20000):
 
 
 def window_from_case(case):
-    raw = (case.get('event_time') or '').strip()
-    m = re.match(r'(?:(\d{4})-(\d{2})-(\d{2})\s+)?(\d{1,2}):(\d{2})(?::(\d{2}))?', raw)
-    if not m:
-        return None, None, None
-    base = int(m.group(4)) * 3600 + int(m.group(5)) * 60 + int(m.group(6) or 0)
-    before = WINDOW_BEFORE_MIN * 60
-    after = WINDOW_AFTER_MIN * 60
-    if case.get('time_type') == 'device':
-        before += DEVICE_EXTRA_MIN * 60
-        after += DEVICE_EXTRA_MIN * 60
-    start = max(0, base - before)
-    end = min(24 * 3600 - 1, base + after)
-    return start, end, '%02d:%02d:%02d - %02d:%02d:%02d' % (
-        start // 3600, start % 3600 // 60, start % 60, end // 3600, end % 3600 // 60, end % 60)
+    return timeutil.window_seconds(case.get('event_time') or '', case.get('time_type') or 'pc')
 
 
 def preprocess(case, settings, case_dir):
     """Convert RTF, slice logs, summarize pcap. Returns summary dict."""
     txt_dir = os.path.join(case_dir, 'txt')
     os.makedirs(txt_dir, exist_ok=True)
-    start_s, end_s, win_label = window_from_case(case)
-    results = {'window': win_label, 'files': []}
+    window = window_from_case(case)
+    if not window:
+        raise PreprocessError(
+            '问题时间格式无法识别（当前：%r）。请改成例如 “2026-11-24 18:47:21” 或 '
+            '“2026年11月24日 18点47分21秒” 后重新预处理。' % (case.get('event_time') or ''))
+    start_s, end_s, win_label = window
+    results = {'window': win_label, 'files': [], 'warnings': []}
 
     for f in case.get('files', []):
         name = f['name']
         src = os.path.join(case_dir, 'raw', name)
         kind = f.get('kind')
         if not os.path.exists(src):
+            results['warnings'].append('%s：原始文件不存在，已跳过' % name)
             continue
         info = {'name': name, 'kind': kind}
         if kind == 'rtf':
@@ -123,14 +123,14 @@ def preprocess(case, settings, case_dir):
             code, _ = run_script(settings, ['rtf_to_text.py', src, out])
             info['convert'] = 'ok' if code == 0 and os.path.exists(out) else 'fail'
             if info['convert'] == 'ok':
-                lines, total, in_win = slice_text_file(out, start_s, end_s) if start_s is not None else ([], 0, 0)
+                lines, total, in_win = slice_text_file(out, start_s, end_s)
                 slice_path = os.path.join(txt_dir, 'slice_' + name + '.txt')
                 with open(slice_path, 'w', encoding='utf-8') as w:
                     w.write('\n'.join(lines))
                 info.update(slice=slice_path, lines_total=total, lines_in_window=in_win)
+            else:
+                results['warnings'].append('%s：RTF 转文本失败，已跳过' % name)
         elif kind == 'log':
-            if start_s is None:
-                continue
             lines, total, in_win = slice_text_file(src, start_s, end_s)
             slice_path = os.path.join(txt_dir, 'slice_' + name + '.txt')
             with open(slice_path, 'w', encoding='utf-8') as w:
@@ -143,6 +143,19 @@ def preprocess(case, settings, case_dir):
                 w.write(out[:8000])
             info.update(pcap=p, ok=(code == 0))
         results['files'].append(info)
+
+    for info in results['files']:
+        if info.get('kind') in ('rtf', 'log') and (info.get('lines_total') or 0) > 0 \
+                and not info.get('lines_in_window'):
+            results['warnings'].append('%s：时间窗内没有日志行（总行数 %s）'
+                                       % (info['name'], info.get('lines_total')))
+
+    has_lines = any((f.get('lines_in_window') or 0) > 0 for f in results['files'])
+    has_pcap = any(f.get('kind') == 'pcap' for f in results['files'])
+    if not has_lines and not has_pcap:
+        raise PreprocessError(
+            '时间窗 %s 内没有日志行，请检查问题时间与日志时间是否一致、日志格式是否为 '
+            '“时间前缀”格式。' % win_label)
 
     evidence, meta = build_evidence(case, case_dir, win_label)
     with open(os.path.join(txt_dir, 'evidence.txt'), 'w', encoding='utf-8') as w:
@@ -226,7 +239,9 @@ def build_messages(case, evidence, mode, knowledge_text=''):
         '- boundary.conclusion 写“定界到 X 层 / 疑似 Y 机制 / 请 Z 方确认”；\n'
         '- 每条结论的 evidence 必须是证据原文片段或统计，不能编造；\n'
         '- 证据不足时明确写“证据不足”，并在 pending 里写缺什么；\n'
-        '- handoff 用 5 句话：现象 / 已确认事实 / 已排除层 / 疑似机制 / 需要对方确认什么。\n\n'
+        '- handoff 用 5 句话：现象 / 已确认事实 / 已排除层 / 疑似机制 / 需要对方确认什么；\n'
+        '- 只输出一个合法 JSON 对象：字符串内引号必须转义，不要 markdown/代码围栏/JSON 以外的文字；\n'
+        '- 控制长度：timeline/layers/pending/confirmed_by_test 各不超过 5 条，每条 evidence ≤120 字。\n\n'
         '=== 证据 ===\n%s%s' % (json.dumps(schema, ensure_ascii=False, indent=2), evidence, knowledge_part)
     )
     return [
@@ -235,8 +250,29 @@ def build_messages(case, evidence, mode, knowledge_text=''):
     ]
 
 
-def analyze(case, settings, case_dir, knowledge_text=''):
-    """Run one AI analysis. Returns (result_dict, usage, evidence_chars)."""
+def _brevity_note():
+    return ('\n\n【重要】输出务必精简且严格合法：timeline/layers/pending/confirmed_by_test 各不超过 5 条；'
+            '每条 evidence 不超过 120 字；只输出一个合法 JSON 对象，字符串内引号必须转义；'
+            '不要 markdown、不要代码围栏、不要 JSON 以外的文字。')
+
+
+def _repair_messages(raw):
+    return [
+        {'role': 'system',
+         'content': '你是严格的 JSON 修复器。把用户给出的内容修复为一个合法的 JSON 对象，'
+                    '只输出 JSON，不要解释、不要 markdown、不要代码围栏。保持原有信息，不要编造。'},
+        {'role': 'user', 'content': '把下面内容修复为合法 JSON：\n\n' + (raw or '')[:6000]},
+    ]
+
+
+def analyze(case, settings, case_dir, knowledge_text='', deadline=None):
+    """Run one AI analysis with bounded retries. Returns (result, usage, evidence_chars).
+
+    Retry policy (max 3 model calls total):
+      1. normal call;
+      2. if finish_reason=length -> retry once with bigger max_tokens + brevity note;
+      3. if still not valid JSON -> one json-repair call; failure raises AIJSONError.
+    """
     ev_path = os.path.join(case_dir, 'txt', 'evidence.txt')
     if not os.path.exists(ev_path):
         raise RuntimeError('证据尚未生成，请先执行预处理。')
@@ -244,15 +280,83 @@ def analyze(case, settings, case_dir, knowledge_text=''):
     mode = case.get('output_mode') or 'lite'
     messages = build_messages(case, evidence, mode, knowledge_text)
     max_tokens = MAX_TOKENS_FULL if mode == 'full' else MAX_TOKENS_LITE
-    content, usage = ai.chat(settings, messages, max_tokens=max_tokens, json_mode=True,
-                             timeout=ANALYZE_TIMEOUT_SEC)
-    data = ai.parse_json(content)
-    usage = usage or {}
-    if not usage.get('prompt_tokens'):
-        usage['prompt_tokens'] = ai.estimate_tokens(SKILL_RULES) + ai.estimate_tokens(messages[1]['content'])
-    if not usage.get('completion_tokens'):
-        usage['completion_tokens'] = ai.estimate_tokens(content)
-    return data, {'prompt_tokens': usage['prompt_tokens'], 'completion_tokens': usage['completion_tokens']}, len(evidence)
+    attempts = []
+    usage_total = {'prompt_tokens': 0, 'completion_tokens': 0}
+    last_usage = {}
+
+    def remaining():
+        if deadline is None:
+            return ANALYZE_TIMEOUT_SEC
+        return max(0, int(deadline - time.time()))
+
+    def call(msgs, tokens):
+        rem = remaining()
+        timeout = max(10, min(ANALYZE_TIMEOUT_SEC, rem - 5))
+        content, u = ai.chat(settings, msgs, max_tokens=tokens, json_mode=True, timeout=timeout)
+        u = u or {}
+        for k in ('prompt_tokens', 'completion_tokens'):
+            usage_total[k] += int(u.get(k) or 0)
+        attempts.append({'max_tokens': tokens, 'finish_reason': u.get('finish_reason'),
+                         'json_mode_used': u.get('json_mode_used')})
+        last_usage.update(u)
+        return content, u
+
+    content, u = call(messages, max_tokens)
+    raw = content
+    data = None
+    last_err = None
+    try:
+        data = ai.parse_json(content, finish_reason=(u or {}).get('finish_reason'))
+    except ai.AIJSONError as e:
+        last_err = e
+        if (u or {}).get('finish_reason') == 'length' and remaining() > ANALYZE_MIN_RETRY_SEC:
+            retry_messages = [dict(m) for m in messages]
+            retry_messages[-1]['content'] += _brevity_note()
+            content, u = call(retry_messages, int(max_tokens * 1.6))
+            raw = content
+            try:
+                data = ai.parse_json(content, finish_reason=(u or {}).get('finish_reason'))
+            except ai.AIJSONError as e2:
+                last_err = e2
+        if data is None and raw and remaining() > ANALYZE_MIN_RETRY_SEC:
+            content, u = call(_repair_messages(raw),
+                              min(2200, max(900, len(raw) // 2 + 300)))
+            raw = content
+            try:
+                data = ai.parse_json(content, finish_reason=(u or {}).get('finish_reason'))
+                if isinstance(data, dict):
+                    data['_json_repaired'] = True
+            except ai.AIJSONError as e3:
+                last_err = e3
+        if data is None:
+            err = last_err or ai.AIJSONError('模型返回不是合法 JSON', raw)
+            err.raw = raw or err.raw
+            err.meta = {
+                'finish_reason': (u or {}).get('finish_reason'),
+                'json_mode_used': (u or {}).get('json_mode_used'),
+                'attempts': attempts,
+                'usage': dict(usage_total),
+                'raw_chars': len(raw or ''),
+            }
+            raise err
+    if not isinstance(data, dict):
+        err = ai.AIJSONError('模型返回的 JSON 不是对象（期望 {...}）', raw,
+                             finish_reason=(u or {}).get('finish_reason'))
+        err.meta = {'attempts': attempts, 'usage': dict(usage_total)}
+        raise err
+    if not usage_total.get('prompt_tokens'):
+        usage_total['prompt_tokens'] = ai.estimate_tokens(SKILL_RULES) + ai.estimate_tokens(messages[1]['content'])
+    if not usage_total.get('completion_tokens'):
+        usage_total['completion_tokens'] = ai.estimate_tokens(raw)
+    usage = {
+        'prompt_tokens': usage_total['prompt_tokens'],
+        'completion_tokens': usage_total['completion_tokens'],
+        'attempts': attempts,
+        'finish_reason': (u or {}).get('finish_reason'),
+        'json_mode_used': (u or {}).get('json_mode_used'),
+        'repaired': bool(data.get('_json_repaired')),
+    }
+    return data, usage, len(evidence)
 
 
 def make_six_fields(case, result):

@@ -2,12 +2,25 @@
 # -*- coding: utf-8 -*-
 """Multi-provider LLM client (OpenAI-compatible + Anthropic native)."""
 import json
+import re
 
 import httpx
 
 
 class AIError(Exception):
     pass
+
+
+class AIJSONError(AIError):
+    """Model returned content that could not be parsed as JSON."""
+
+    def __init__(self, message, raw='', position=None, snippet=None, finish_reason=None):
+        super().__init__(message)
+        self.raw = raw or ''
+        self.position = position
+        self.snippet = snippet or ''
+        self.finish_reason = finish_reason
+        self.meta = {}
 
 
 PROVIDERS = {
@@ -181,12 +194,16 @@ def _chat_openai(base, key, model, messages, max_tokens, json_mode, temperature,
     }
     headers = {'Authorization': 'Bearer ' + key, 'Content-Type': 'application/json'}
     body = dict(payload)
+    json_mode_used = bool(json_mode)
     if json_mode:
         body['response_format'] = {'type': 'json_object'}
     try:
         with httpx.Client(timeout=timeout) as c:
             r = c.post(url, headers=headers, json=body)
             if r.status_code == 400 and json_mode:
+                # Some models/gateways do not support response_format: retry without it,
+                # but remember that JSON mode was dropped (surfaced in usage metadata).
+                json_mode_used = False
                 body.pop('response_format', None)
                 r = c.post(url, headers=headers, json=body)
     except httpx.HTTPError as e:
@@ -200,7 +217,9 @@ def _chat_openai(base, key, model, messages, max_tokens, json_mode, temperature,
         raise AIError('返回格式异常：%s' % r.text[:400])
     usage = data.get('usage') or {}
     return content, {'prompt_tokens': usage.get('prompt_tokens', 0),
-                     'completion_tokens': usage.get('completion_tokens', 0)}
+                     'completion_tokens': usage.get('completion_tokens', 0),
+                     'finish_reason': (data.get('choices') or [{}])[0].get('finish_reason'),
+                     'json_mode_used': json_mode_used}
 
 
 def _chat_anthropic(base, key, model, messages, max_tokens, temperature, timeout):
@@ -222,22 +241,90 @@ def _chat_anthropic(base, key, model, messages, max_tokens, temperature, timeout
     content = ''.join(b.get('text', '') for b in data.get('content', []) if b.get('type') == 'text')
     usage = data.get('usage') or {}
     return content, {'prompt_tokens': usage.get('input_tokens', 0),
-                     'completion_tokens': usage.get('output_tokens', 0)}
+                     'completion_tokens': usage.get('output_tokens', 0),
+                     'finish_reason': data.get('stop_reason'),
+                     'json_mode_used': False}
 
 
-def parse_json(content):
-    text = (content or '').strip()
-    if text.startswith('```'):
-        text = text.split('\n', 1)[1] if '\n' in text else text
-        text = text.rsplit('```', 1)[0]
-    try:
-        return json.loads(text)
-    except Exception:
-        start = text.find('{')
-        end = text.rfind('}')
-        if start >= 0 and end > start:
-            return json.loads(text[start:end + 1])
-        raise
+def _balanced_object(text):
+    """Extract the first top-level {...} object, respecting JSON strings.
+
+    Only the object beginning at the first '{' is considered: if it is truncated
+    (unclosed), extraction fails instead of accidentally returning a nested object.
+    """
+    text = text or ''
+    start = text.find('{')
+    if start < 0:
+        return ''
+    depth = 0
+    in_str = False
+    esc = False
+    for i in range(start, len(text)):
+        ch = text[i]
+        if in_str:
+            if esc:
+                esc = False
+            elif ch == '\\':
+                esc = True
+            elif ch == '"':
+                in_str = False
+            continue
+        if ch == '"':
+            in_str = True
+        elif ch == '{':
+            depth += 1
+        elif ch == '}':
+            depth -= 1
+            if depth == 0:
+                return text[start:i + 1]
+    return ''
+
+
+def _repair_text(text):
+    # remove stray trailing commas before } / ]
+    return re.sub(r',\s*([}\]])', r'\1', text)
+
+
+def parse_json(content, finish_reason=None):
+    """Parse model output as JSON with tolerant extraction/repair.
+
+    Raises AIJSONError with the raw content and error position on failure.
+    """
+    raw = (content or '').strip()
+    text = raw.lstrip('\ufeff\u200b\u200c\u200d ').strip()
+    if not text:
+        raise AIJSONError('模型返回为空（finish_reason=%s）' % finish_reason, raw,
+                          finish_reason=finish_reason)
+    no_fence = re.sub(r'```[a-zA-Z]*', ' ', text).replace('```', ' ')
+    no_fence = re.sub(r'~~~[a-zA-Z]*', ' ', no_fence).replace('~~~', ' ').strip()
+    candidates = []
+    for c in (text, no_fence):
+        if c and c not in candidates:
+            candidates.append(c)
+    for c in (text, no_fence):
+        bal = _balanced_object(c)
+        if bal and bal not in candidates:
+            candidates.append(bal)
+    last_exc = None
+    used = ''
+    for cand in candidates:
+        for attempt in (cand, _repair_text(cand)):
+            for strict in (True, False):
+                try:
+                    return json.loads(attempt, strict=strict)
+                except Exception as e:
+                    last_exc = e
+                    used = attempt
+    pos = getattr(last_exc, 'pos', None)
+    snippet = ''
+    if pos is not None and used:
+        snippet = used[max(0, pos - 40):pos + 40].replace('\n', ' ')
+    msg = '模型返回的 JSON 不合法：%s' % (last_exc or '未知')
+    if finish_reason == 'length':
+        msg += '（finish_reason=length，输出可能被 max_tokens 截断）'
+    if pos is not None:
+        msg += '；位置 %s 附近：…%s…' % (pos, snippet)
+    raise AIJSONError(msg, raw, position=pos, snippet=snippet, finish_reason=finish_reason)
 
 
 def estimate_tokens(text):

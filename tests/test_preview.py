@@ -42,11 +42,13 @@ def main():
     }).json()
     cid = case['id']
 
-    utf8_lines = ['第%d行 OTA 0x55 解析失败 msgId=%d' % (i, i) for i in range(1, 7)]
+    utf8_lines = ['[10:00:0%d:000]2026-01-01 10:00:0%d 第%d行 OTA 0x55 解析失败 msgId=%d'
+                  % (i, i, i, i) for i in range(1, 7)]
     utf8 = ('\n'.join(utf8_lines) + '\n').encode('utf-8')
     a.post(BASE + '/api/cases/%s/upload' % cid, params={'name': 'utf8.log'}, content=utf8,
            headers={'Content-Type': 'application/octet-stream'}).raise_for_status()
-    gbk = '中文GBK日志第一行\n第二行 payload\n'.encode('gbk')
+    gbk = ('[10:00:01:000]2026-01-01 10:00:01 中文GBK日志第一行\n'
+           '[10:00:02:000]2026-01-01 10:00:02 第二行 payload\n').encode('gbk')
     a.post(BASE + '/api/cases/%s/upload' % cid, params={'name': 'gbk.log'}, content=gbk,
            headers={'Content-Type': 'application/octet-stream'}).raise_for_status()
 

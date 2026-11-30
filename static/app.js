@@ -567,7 +567,7 @@ function renderNew() {
     <h2>新建案件</h2>
     <div class="grid2">
       <label class="field"><span>标题 *</span><input id="f-title" placeholder="如：OTA 强制升级不下载"></label>
-      <label class="field"><span>问题发生时间 *</span><input id="f-time" placeholder="2026-11-24 18:47:21"></label>
+      <label class="field"><span>问题发生时间 *</span><input id="f-time" placeholder="2026-11-24 18:47:21"><small class="muted">支持 2026-11-24 18:47:21 / 2026年11月24日 18点47分；日志按此时分秒切窗</small></label>
       <label class="field"><span>时间口径</span>
         <select id="f-timetype"><option value="pc">PC 时间（日志行首）</option><option value="device">设备时间（RTC）</option></select></label>
       <label class="field"><span>分级</span>
@@ -736,7 +736,19 @@ async function renderCase(id) {
     `<div class="comment"><b>${esc(x.author)}</b> <span class="muted">${esc(x.at)}</span><p>${esc(x.content)}</p></div>`).join('') || '<span class="muted">暂无评论</span>';
   const events = (c.events || []).slice().reverse().slice(0, 30).map(x =>
     `<div class="event"><span class="muted">${esc(x.at)}</span> <b>${esc(x.actor)}</b> ${esc(EVENT_LABELS[x.type] || x.type)}${x.reason ? '：' + esc(x.reason) : ''}${x.file ? '：' + esc(x.file) : ''}${x.to ? ' → ' + esc(statusLabel(x.to)) : ''}</div>`).join('') || '<span class="muted">暂无动态</span>';
-  const anaRows = analyses.map(a => `<tr><td>${esc(a.started_at || '-')}</td><td>${esc(modeLabel(a.mode))}</td><td>${esc((a.provider || '') + '/' + (a.model || ''))}</td><td>${a.status === 'done' ? '<span class="tag ok">完成</span>' : a.status === 'running' ? '<span class="tag brand">进行中</span>' : '<span class="tag err">' + esc(a.error || a.status) + '</span>'}</td><td class="muted">${esc((a.summary || '').slice(0, 60))}</td><td><button class="mini" data-ana="${esc(a.id)}">查看</button>${(a.status === 'done' && canEdit) ? ' <button class="mini" data-adopt="' + esc(a.id) + '">采用</button>' : ''}</td></tr>`).join('');
+  const anaRows = analyses.map(a => {
+    const status = a.status === 'done'
+      ? '<span class="tag ok">完成</span>' + (a.usage && a.usage.repaired ? ' <span class="tag warn">已自动修复JSON</span>' : '')
+      : a.status === 'running'
+        ? '<span class="tag brand">进行中</span>'
+        : '<span class="tag err">' + esc(a.error || a.status) + '</span>';
+    const actions = '<button class="mini" data-ana="' + esc(a.id) + '">查看</button>'
+      + (a.status === 'error' ? ' <button class="mini" data-err="' + esc(a.id) + '">错误详情</button>' : '')
+      + ((a.status === 'done' && canEdit) ? ' <button class="mini" data-adopt="' + esc(a.id) + '">采用</button>' : '');
+    return '<tr><td>' + esc(a.started_at || '-') + '</td><td>' + esc(modeLabel(a.mode)) + '</td>'
+      + '<td>' + esc((a.provider || '') + '/' + (a.model || '')) + '</td><td>' + status + '</td>'
+      + '<td class="muted">' + esc((a.summary || '').slice(0, 60)) + '</td><td>' + actions + '</td></tr>';
+  }).join('');
   const knDocs = (analyses[0] && analyses[0].knowledge_docs) || [];
   const knHtml = knDocs.length
     ? knDocs.map(d => '<span class="tag">' + esc(d.title) + '</span>').join(' ')
@@ -764,7 +776,9 @@ async function renderCase(id) {
       负责人 ${esc(c.owner || '-')} · 指派 ${esc(c.assignee || '-')} · v${c.version} · 更新于 ${esc(c.updated_at || c.created_at)}
     </div>
     ${c.symptom ? '<div class="symptom">' + esc(c.symptom) + '</div>' : ''}
-    ${c.error ? '<div class="notice err" style="margin-top:10px">' + esc(c.error) + '</div>' : ''}
+    ${c.error ? '<div class="notice err" style="margin-top:10px">' + esc(c.error)
+      + (analyses.some(a => a.status === 'error') ? '<div class="muted" style="margin-top:6px">可在下方「历史分析 → 错误详情」查看模型原始输出</div>' : '')
+      + '</div>' : ''}
     <div class="row" style="margin-top:12px">${statusSelect}
       ${canEdit ? '<span style="width:12px"></span><select id="f-assignee2"></select><button id="btn-assign">指派</button>' : ''}
     </div>
@@ -774,6 +788,7 @@ async function renderCase(id) {
   <div class="card">
     <h2>预处理</h2>
     <div class="muted">时间窗：${esc(p.window || '未生成')} · 证据 ${p.evidence_chars || 0} 字符（上限 16000）</div>
+    ${(p.warnings && p.warnings.length) ? '<div class="notice warn" style="margin-top:8px">' + p.warnings.map(esc).join('<br>') + '</div>' : ''}
     ${evFiles}
     <div style="margin-top:10px"><button id="btn-ev">查看发送给 AI 的证据</button></div>
     <pre class="evidence" id="ev-box" style="display:none"></pre>
@@ -800,7 +815,7 @@ async function renderCase(id) {
     ${mergedRows}
     ${canEdit && !c.merged_into ? '<div class="row" style="margin-top:8px"><input id="merge-target" placeholder="输入要合并到本案的案件 ID" style="width:320px"><button id="btn-merge-add">合并到本案</button></div><div class="muted">合并后目标案件默认从列表隐藏，数据/附件保留，可随时取消合并。</div>' : ''}
   </div>
-  <div class="card"><h2>历史分析</h2>${analyses.length ? '<table><thead><tr><th>时间</th><th>模式</th><th>模型</th><th>状态</th><th>结论</th><th></th></tr></thead><tbody>' + anaRows + '</tbody></table>' : '<span class="muted">暂无分析记录</span>'}</div>
+  <div class="card"><h2>历史分析</h2>${analyses.length ? '<table><thead><tr><th>时间</th><th>模式</th><th>模型</th><th>状态</th><th>结论</th><th></th></tr></thead><tbody>' + anaRows + '</tbody></table>' : '<span class="muted">暂无分析记录</span>'}<div id="err-box" style="margin-top:12px"></div></div>
   <div class="card"><h2>附件</h2>${files}<pre class="evidence" id="preview-box" style="display:none"></pre></div>
   <div class="card"><h2>评论</h2><div id="comments">${comments}</div>
     <div class="row" style="margin-top:10px"><input id="f-comment" placeholder="写评论…" style="flex:1"><button class="primary" id="btn-comment">发表</button></div>
@@ -889,6 +904,21 @@ async function renderCase(id) {
   app.querySelectorAll('[data-ana]').forEach(b => b.onclick = async () => {
     try { const rec = await api('/api/cases/' + encodeURIComponent(id) + '/analyses/' + encodeURIComponent(b.dataset.ana)); renderResult(rec.result || {}, '历史分析 · ' + (rec.started_at || '')); }
     catch (e) { toast(e.message); }
+  });
+  app.querySelectorAll('[data-err]').forEach(b => b.onclick = async () => {
+    const box = document.getElementById('err-box');
+    if (!box) return;
+    try {
+      const rec = await api('/api/cases/' + encodeURIComponent(id) + '/analyses/' + encodeURIComponent(b.dataset.err));
+      const meta = rec.meta ? JSON.stringify(rec.meta, null, 2) : '';
+      box.innerHTML = '<h3>错误详情 · ' + esc(rec.started_at || '') + '</h3>'
+        + '<div class="notice err">' + esc(rec.error || '') + '</div>'
+        + (rec.raw_content
+          ? '<div class="muted">模型原始输出（可能已截断保存）：</div><pre class="evidence">' + esc(rec.raw_content) + '</pre>'
+          : '<div class="muted">该分析记录没有保存原始输出（旧版本记录）。</div>')
+        + (meta ? '<div class="muted">调用元数据：</div><pre class="evidence">' + esc(meta) + '</pre>' : '');
+      box.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    } catch (e) { toast(e.message); }
   });
   app.querySelectorAll('[data-adopt]').forEach(b => b.onclick = async () => {
     if (!confirm('采用这次分析结果作为当前结果？人工定稿会被清除。')) return;
@@ -1027,7 +1057,7 @@ function renderEditPanel(c, id) {
     <div class="notice">编辑会更新案件内容（版本号会 +1）；分析中不可编辑。</div>
     <div class="grid2">
       <label class="field"><span>标题</span><input id="e-title" value="${esc(c.title)}"></label>
-      <label class="field"><span>问题时间</span><input id="e-time" value="${esc(c.event_time)}"></label>
+      <label class="field"><span>问题时间</span><input id="e-time" value="${esc(c.event_time)}"><small class="muted">支持 2026-11-24 18:47:21 / 2026年11月24日 18点47分</small></label>
       <label class="field"><span>时间口径</span><select id="e-timetype"><option value="pc" ${c.time_type === 'pc' ? 'selected' : ''}>PC 时间</option><option value="device" ${c.time_type === 'device' ? 'selected' : ''}>设备时间</option></select></label>
       <label class="field"><span>分级</span><select id="e-grade">${['P0', 'P1', 'P2'].map(g => `<option ${g === c.grade ? 'selected' : ''}>${g}</option>`).join('')}</select></label>
       <label class="field"><span>项目</span><input id="e-project" value="${esc(c.project || '')}"></label>
@@ -1278,6 +1308,9 @@ async function renderSettings() {
         }),
       });
       out.textContent = r.ok ? ('连接正常：' + (r.reply || '')) : ('失败：' + (r.error || ''));
+      if (r.ok && r.usage && r.usage.json_mode_used === false) {
+        out.textContent += '（提示：该模型不支持 JSON 模式，已自动降级；分析可能不稳定，可换模型）';
+      }
     } catch (e) { out.textContent = '失败：' + e.message; }
   };
 }

@@ -24,8 +24,14 @@ PY = sys.executable
 DATA = os.path.join(ROOT, 'tests', '_run_data')
 SERVER_LOG = os.path.join(ROOT, 'tests', '_run_server.log')
 
+UNIT_TESTS = [
+    ('repo_unit', 'test_repo.py'),
+    ('ai_json_unit', 'test_ai_json.py'),
+]
+
 SERVER_TESTS = [
     ('smoke_core', 'smoke_test.py'),
+    ('time_parse', 'test_time_parse.py'),
     ('real_case_53MB', 'test_real_case.py'),
     ('backup_restore', 'test_backup.py'),
     ('batch_ops', 'test_batch.py'),
@@ -88,10 +94,14 @@ def main():
     if not skill:
         print('WARN: TRIAGE_SKILL_DIR not set and default skill path missing; preprocessing/xlsx tests may fail')
 
-    r = run_cmd([PY, os.path.join(ROOT, 'tests', 'test_repo.py')], timeout=120)
-    ok = r.returncode == 0
-    results.append(('repo_unit', ok, (r.stdout or '').strip().splitlines()[-1] if ok and (r.stdout or '').strip() else (r.stderr or '')[-300:]))
-    print(('PASS' if ok else 'FAIL'), 'repo_unit')
+    for name, script in UNIT_TESTS:
+        r = run_cmd([PY, os.path.join(ROOT, 'tests', script)], timeout=120)
+        ok = r.returncode == 0
+        note = ((r.stdout or '').strip().splitlines() or [''])[-1] if ok else (r.stderr or '')[-300:]
+        results.append((name, ok, note))
+        print(('PASS' if ok else 'FAIL'), name)
+        if not ok:
+            print(((r.stdout or '') + '\n' + (r.stderr or '')).strip()[-600:])
 
     for name, script in SERVER_TESTS:
         shutil.rmtree(DATA, ignore_errors=True)

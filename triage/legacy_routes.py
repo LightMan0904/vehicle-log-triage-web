@@ -25,7 +25,7 @@ from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, Red
 from fastapi.staticfiles import StaticFiles
 from starlette.background import BackgroundTask
 
-from triage import config
+from triage import config, timeutil
 from triage.services import ai, backup, dingtalk, knowledge, notify, pipeline, similar
 from triage.storage import repo
 
@@ -313,6 +313,11 @@ def _normalize_case(c):
     c.setdefault('logs', [])
     if c.get('status') not in STATUS_LABELS:
         c['status'] = 'created'
+    raw_time = c.get('event_time') or ''
+    canon = timeutil.canonical_event_time(raw_time)
+    if canon and canon != raw_time:
+        c.setdefault('event_time_raw', raw_time)
+        c['event_time'] = canon
     return c
 
 
@@ -1365,6 +1370,11 @@ async def create_case(request: Request):
     body = await request.json()
     if not body.get('title'):
         raise HTTPException(400, 'title required')
+    raw_time = (body.get('event_time') or '').strip()
+    canon_time = timeutil.canonical_event_time(raw_time)
+    if not canon_time:
+        raise HTTPException(400, '问题时间格式无法识别，请用“2026-11-24 18:47:21”或'
+                                '“2026年11月24日 18点47分21秒”')
     stamp = datetime.now().strftime('%Y%m%d-%H%M%S')
     slug = re.sub(r'[^a-zA-Z0-9]+', '-', body.get('title', ''))[:24].strip('-').lower()
     # Always append a random suffix: Chinese titles reduce to the same slug (or empty),
@@ -1378,7 +1388,8 @@ async def create_case(request: Request):
     case = {
         'id': cid,
         'title': (body.get('title') or '').strip(),
-        'event_time': (body.get('event_time') or '').strip(),
+        'event_time': canon_time,
+        'event_time_raw': raw_time if raw_time != canon_time else '',
         'time_type': body.get('time_type') or 'pc',
         'project': (body.get('project') or '').strip(),
         'module': (body.get('module') or '').strip(),
@@ -1423,9 +1434,20 @@ async def update_case(cid: str, request: Request):
         raise HTTPException(409, '分析中不能编辑，请先取消分析')
     if 'version' in body and int(body['version']) != int(case.get('version') or 0):
         raise HTTPException(409, '案件已被他人修改，请刷新后重试')
+    if 'event_time' in body and body['event_time'] is not None:
+        raw_time = str(body['event_time']).strip()
+        canon = timeutil.canonical_event_time(raw_time)
+        if not canon:
+            raise HTTPException(400, '问题时间格式无法识别，请用“2026-11-24 18:47:21”或'
+                                    '“2026年11月24日 18点47分21秒”')
+        body['event_time'] = canon
+        if raw_time != canon:
+            body['event_time_raw'] = raw_time
     changed = {}
 
     def fn(c):
+        if 'event_time_raw' in body:
+            c['event_time_raw'] = body['event_time_raw']
         for k in ('title', 'event_time', 'time_type', 'project', 'module', 'symptom', 'grade', 'output_mode'):
             if k in body and body[k] is not None and str(body[k]).strip() != str(c.get(k) or '').strip():
                 changed[k] = body[k]
@@ -1763,10 +1785,11 @@ def preprocess(cid: str, request: Request):
             c.setdefault('status_history', []).append(
                 {'from': 'preprocessing', 'to': 'preprocessed', 'by': username, 'at': now_str(), 'reason': '预处理完成'})
             add_event(c, username, 'preprocess_done', window=info.get('window'),
-                      evidence_chars=info.get('evidence_chars'))
+                      evidence_chars=info.get('evidence_chars'), warnings=info.get('warnings') or [])
         result = mutate_case(cid, done)
         audit(request, username, 'case_preprocess', 'case', cid,
-              {'window': info.get('window'), 'evidence_chars': info.get('evidence_chars')})
+              {'window': info.get('window'), 'evidence_chars': info.get('evidence_chars'),
+               'warnings': info.get('warnings') or []})
         return {'ok': True, 'preprocess': result.get('preprocess')}
     except Exception as e:
         def fail(c):
@@ -1774,6 +1797,8 @@ def preprocess(cid: str, request: Request):
             c['error'] = str(e)
             add_event(c, username, 'preprocess_error', error=str(e)[:200])
         mutate_case(cid, fail)
+        if isinstance(e, pipeline.PreprocessError):
+            raise HTTPException(400, str(e))
         raise HTTPException(500, str(e))
 
 
@@ -1811,7 +1836,8 @@ def _analyze_worker(cid, settings, aid, started, knowledge_text=''):
             ev = open(os.path.join(case_dir(cid), 'txt', 'evidence.txt'), encoding='utf-8', errors='replace').read()
             result, usage = pipeline.mock_result(case, ev, case_dir(cid)), {'prompt_tokens': 0, 'completion_tokens': 0}
         else:
-            result, usage, _ = pipeline.analyze(case, settings, case_dir(cid), knowledge_text=knowledge_text)
+            result, usage, _ = pipeline.analyze(case, settings, case_dir(cid), knowledge_text=knowledge_text,
+                                                deadline=started + pipeline.ANALYZE_TIMEOUT_SEC)
         c = load_case(cid)
         if c.get('deleted_at'):
             update_analysis(cid, aid, status='cancelled', finished_at=now_str(), error='案件已删除')
@@ -1845,6 +1871,27 @@ def _analyze_worker(cid, settings, aid, started, knowledge_text=''):
                                    '模式 %s · %s tokens' % (updated.get('output_mode'),
                                                            (usage.get('prompt_tokens', 0) + usage.get('completion_tokens', 0))),
                                    cid)
+    except ai.AIJSONError as e:
+        meta = getattr(e, 'meta', {}) or {}
+        msg = 'AI 返回内容不是合法 JSON，已自动重试/修复仍失败：%s' % str(e)
+        try:
+            update_analysis(cid, aid, status='error', finished_at=now_str(),
+                            error=msg[:500], raw_content=(e.raw or '')[:8000], meta=meta,
+                            usage=meta.get('usage'))
+            c = load_case(cid)
+            if c.get('active_analysis') == aid:
+                def fn(c2):
+                    c2['active_analysis'] = None
+                    if c2.get('status') == 'analyzing':
+                        c2['status'] = 'error'
+                        c2['error'] = msg[:300]
+                    add_event(c2, 'system', 'analyze_error', analysis_id=aid, error=msg[:200])
+                updated = mutate_case(cid, fn)
+                for u in case_recipients(updated):
+                    push_user_notification(u, 'analysis_error', '分析失败：%s' % (updated.get('title') or cid),
+                                           '模型返回不是合法 JSON（原始输出已保存，可在历史分析查看）', cid)
+        except HTTPException:
+            pass
     except Exception as e:
         update_analysis(cid, aid, status='error', finished_at=now_str(), error=str(e)[:500])
         try:
@@ -1880,6 +1927,15 @@ async def analyze(cid: str, request: Request):
         case['output_mode'] = mode
     if not case.get('files'):
         raise HTTPException(400, '请先上传日志文件')
+    pre = case.get('preprocess') or {}
+    if not pre.get('window'):
+        raise HTTPException(400, '还没有有效的预处理结果，请先点「预处理」；'
+                                '若问题时间格式不规范，请先改正后重新预处理')
+    file_infos = pre.get('files') or []
+    has_lines = any((f.get('lines_in_window') or 0) > 0 for f in file_infos)
+    has_pcap = any(f.get('kind') == 'pcap' for f in file_infos)
+    if not has_lines and not has_pcap:
+        raise HTTPException(400, '时间窗内没有日志行，请检查问题时间与日志时间是否一致后重新预处理')
     settings = user_settings(username)
     if not settings.get('api_key') and settings.get('provider') != 'ollama' and not settings.get('mock'):
         raise HTTPException(400, '未配置模型 API Key，请先到「设置」填写')
