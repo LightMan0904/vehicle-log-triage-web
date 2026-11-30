@@ -16,6 +16,7 @@ import shutil
 import sys
 import threading
 import time
+import zipfile
 from collections import defaultdict
 from datetime import datetime
 
@@ -2108,13 +2109,16 @@ def defect_row(case, source='effective'):
             '；'.join(x['name'] for x in case.get('files') or []), case.get('id') or '']
 
 
-def _defect_csv_response(rows, filename):
+def _defect_csv_bytes(rows):
     buf = io.StringIO()
     writer = csv.writer(buf)
     writer.writerow(DEFECT_HEADERS)
     writer.writerows(rows)
-    data = '\ufeff' + buf.getvalue()
-    return Response(content=data.encode('utf-8'), media_type='text/csv; charset=utf-8',
+    return ('\ufeff' + buf.getvalue()).encode('utf-8')
+
+
+def _defect_csv_response(rows, filename):
+    return Response(content=_defect_csv_bytes(rows), media_type='text/csv; charset=utf-8',
                     headers={'Content-Disposition': 'attachment; filename="%s"' % filename})
 
 
@@ -2147,6 +2151,45 @@ def export_defect_batch(request: Request, ids: str = '', source: str = 'effectiv
     audit(request, username, 'case_defect_batch_export', 'batch', None,
           {'requested': len(id_list), 'exported': len(rows), 'skipped': len(skipped), 'source': source})
     return _defect_csv_response(rows, 'defects-batch.csv')
+
+
+@app.get('/api/batch/reports.zip')
+def export_batch_reports(request: Request, ids: str = '', source: str = 'effective'):
+    username = require_user(request)
+    id_list = [x.strip() for x in (ids or '').split(',') if x.strip()][:100]
+    if not id_list:
+        raise HTTPException(400, '没有选择案件')
+    source = 'ai' if source == 'ai' else 'effective'
+    items, skipped = [], []
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, 'w', zipfile.ZIP_DEFLATED) as z:
+        for cid in id_list:
+            try:
+                case = load_case(cid)
+            except HTTPException:
+                skipped.append({'id': cid, 'reason': '案件不存在'})
+                continue
+            if not can_view_case(case, username):
+                skipped.append({'id': cid, 'reason': '无权限'})
+                continue
+            z.writestr('reports/%s-report.md' % cid, _render_report_md(case, source))
+            z.writestr('defects/%s-defect.csv' % cid, _defect_csv_bytes([defect_row(case, source)]))
+            items.append({'id': cid, 'title': case.get('title') or '',
+                          'status': case.get('status'), 'grade': case.get('grade'),
+                          'manual_edited': bool(case.get('manual_result'))})
+        manifest = {
+            'generated_at': now_str(), 'source': source,
+            'count': len(items), 'items': items, 'skipped': skipped,
+            'note': 'reports/ 为 Markdown 报告，defects/ 为缺陷单 CSV；source=ai 表示 AI 原稿，effective 表示人工定稿（如有）。',
+        }
+        z.writestr('manifest.json', json.dumps(manifest, ensure_ascii=False, indent=2))
+    data = buf.getvalue()
+    audit(request, username, 'case_report_batch_export', 'batch', None,
+          {'requested': len(id_list), 'exported': len(items), 'skipped': len(skipped),
+           'source': source, 'size': len(data)})
+    fname = 'triage-reports-%s.zip' % datetime.now().strftime('%Y%m%d-%H%M%S')
+    return Response(content=data, media_type='application/zip',
+                    headers={'Content-Disposition': 'attachment; filename="%s"' % fname})
 
 
 @app.post('/api/batch/assign')
@@ -2287,7 +2330,7 @@ def health():
         counts = repo.counts()
     except Exception:
         counts = {}
-    return {'ok': True, 'version': '0.9.0', 'storage': 'sqlite',
+    return {'ok': True, 'version': '0.9.1', 'storage': 'sqlite',
             'providers': len(ai.PROVIDERS), 'counts': counts,
             'dingtalk': {'configured': dingtalk.public_config()['configured'],
                          'enabled': dingtalk.public_config()['enabled']},

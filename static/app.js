@@ -406,7 +406,8 @@ async function loadCases() {
       + '<button id="btn-batch-assign">批量指派</button>'
       + '<select id="batch-status"><option value="">目标状态…</option>' + statusOpts + '</select>'
       + '<button id="btn-batch-status">批量变更状态</button>'
-      + '<button id="btn-batch-defect">批量导出缺陷单</button></div>';
+      + '<button id="btn-batch-defect">批量导出缺陷单</button>'
+      + '<button id="btn-batch-reports">批量导出报告 ZIP</button></div>';
     let rows = '';
     for (const c of data.items) {
       const open = '<a href="#/case/' + encodeURIComponent(c.id) + '">' + esc(c.title) + '</a>';
@@ -473,6 +474,11 @@ async function loadCases() {
         const ids = selIds();
         if (!ids.length) { toast('先勾选案件'); return; }
         window.open('/api/batch/defect.csv?ids=' + encodeURIComponent(ids.join(',')), '_blank');
+      };
+      document.getElementById('btn-batch-reports').onclick = () => {
+        const ids = selIds();
+        if (!ids.length) { toast('先勾选案件'); return; }
+        window.open('/api/batch/reports.zip?ids=' + encodeURIComponent(ids.join(',')), '_blank');
       };
     }
     box.querySelectorAll('[data-restore]').forEach(b => b.onclick = async () => {
