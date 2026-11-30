@@ -1,11 +1,19 @@
-/* 车载日志问题定位控制台 - frontend */
+/* 车载日志问题定位控制台 - frontend (v0.2) */
 const app = document.getElementById('app');
 let pollTimer = null;
-let lastStatus = '';
 let toastTimer = null;
 let me = null;
 let providers = null;
-let facets = { projects: [], modules: [], statuses: [] };
+let cat = { status_labels: {}, transitions: {}, manual_targets: [] };
+let facets = { projects: [], modules: [] };
+const listState = { q: '', project: '', module: '', status: '', grade: '', mine: false, assigned: false, sort: 'updated_at', order: 'desc', page: 1, page_size: 20, trash: false };
+const EVENT_LABELS = {
+  create: '创建', update: '编辑', assign: '指派', delete: '删除', restore: '恢复',
+  upload: '上传附件', delete_file: '删除附件', comment: '评论', status: '状态变更',
+  preprocess_start: '开始预处理', preprocess_done: '预处理完成', preprocess_error: '预处理失败',
+  analyze_start: '开始分析', analyze_done: '分析完成', analyze_error: '分析失败',
+  analyze_timeout: '分析超时', analyze_cancel: '取消分析', analyze_interrupted: '分析中断',
+};
 
 function esc(s) {
   return String(s == null ? '' : s)
@@ -30,13 +38,10 @@ async function api(path, opts) {
   return data;
 }
 function statusTag(s) {
-  const map = {
-    created: ['待预处理', ''], preprocessing: ['预处理中', 'brand'], preprocessed: ['已预处理', 'ok'],
-    analyzing: ['分析中', 'brand'], done: ['已完成', 'ok'], error: ['出错', 'err'], cancelled: ['已取消', 'warn'],
-  };
-  const m = map[s] || [s, ''];
-  return '<span class="tag ' + m[1] + '">' + esc(m[0]) + '</span>';
+  const cls = { analyzing: 'brand', done: 'ok', closed: '', preprocessed: 'ok', error: 'err', cancelled: 'warn', dev_confirm: 'warn', fixed: 'brand', verified: 'ok' };
+  return '<span class="tag ' + (cls[s] || '') + '">' + esc(cat.status_labels[s] || s) + '</span>';
 }
+function statusLabel(s) { return cat.status_labels[s] || s; }
 function modeLabel(m) { return m === 'full' ? '完整报告' : '轻量分析'; }
 function stopPoll() { if (pollTimer) { clearInterval(pollTimer); pollTimer = null; } }
 
@@ -45,15 +50,23 @@ window.addEventListener('hashchange', () => { if (me) route(); });
 window.addEventListener('load', boot);
 
 async function boot() {
-  try { me = await api('/api/me'); renderUserBox(); route(); }
+  try { me = await api('/api/me'); renderUserBox(); await loadCatalog(); route(); }
   catch (e) { renderLogin(); }
+}
+async function loadCatalog() {
+  try {
+    const f = await api('/api/cases/facets');
+    facets = f;
+    cat = { status_labels: f.status_labels || {}, transitions: f.transitions || {}, manual_targets: f.manual_targets || [] };
+  } catch (e) { /* ignore */ }
 }
 
 function renderUserBox() {
   const box = document.getElementById('userbox');
   if (!box) return;
   if (!me) { box.innerHTML = ''; return; }
-  box.innerHTML = esc(me.username) + ' <a href="#" id="logout">退出</a>';
+  box.innerHTML = esc(me.username) + (me.is_admin ? ' <span class="tag brand">管理员</span>' : '')
+    + ' <a href="#" id="logout">退出</a>';
   document.getElementById('logout').onclick = async (e) => {
     e.preventDefault();
     await api('/api/auth/logout', { method: 'POST' });
@@ -66,9 +79,9 @@ function renderLogin(register) {
   app.innerHTML = `
   <div class="card login-card">
     <h2>${register ? '注册账号' : '登录'}</h2>
-    <div class="muted" style="margin-bottom:12px">本地多账号：每个人的模型配置、API Key、技能目录互相独立。</div>
+    <div class="muted" style="margin-bottom:12px">本地多账号：每个人的模型配置、API Key、技能目录互相独立。${register && '<br>第一个注册的账号会成为管理员。'}</div>
     <label class="field"><span>用户名</span><input id="l-user" placeholder="2~20 位"></label>
-    <label class="field"><span>密码</span><input id="l-pass" type="password" placeholder="至少 4 位"></label>
+    <label class="field"><span>密码</span><input id="l-pass" type="password" placeholder="至少 6 位"></label>
     <div class="row">
       <button class="primary" id="l-go">${register ? '注册并登录' : '登录'}</button>
       <a href="#" id="l-switch" class="muted">${register ? '已有账号，去登录' : '没有账号？注册'}</a>
@@ -82,14 +95,13 @@ function renderLogin(register) {
     const err = document.getElementById('l-err');
     err.style.display = 'none';
     try {
-      const r = await api('/api/auth/' + (register ? 'register' : 'login'), {
+      await api('/api/auth/' + (register ? 'register' : 'login'), {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ username, password }),
       });
       me = await api('/api/me');
-      renderUserBox();
-      location.hash = '#/';
-      route();
+      renderUserBox(); await loadCatalog();
+      location.hash = '#/'; route();
     } catch (e2) { err.textContent = e2.message; err.style.display = 'block'; }
   };
   document.getElementById('l-go').onclick = go;
@@ -107,82 +119,136 @@ function route() {
 }
 
 /* ---------------- cases list ---------------- */
-async function getFacets() {
-  try { facets = await api('/api/cases/facets'); } catch (e) { /* ignore */ }
-}
-function filterQuery() {
+function listQuery() {
   const p = new URLSearchParams();
-  const q = document.getElementById('f-q');
-  if (q && q.value.trim()) p.set('q', q.value.trim());
-  for (const id of ['f-project', 'f-module', 'f-status', 'f-grade']) {
-    const el = document.getElementById(id);
-    if (el && el.value) p.set(id.slice(2), el.value);
+  for (const k of ['q', 'project', 'module', 'status', 'grade']) {
+    const v = document.getElementById('f-' + k);
+    if (v && v.value) p.set(k, v.value);
   }
-  const mine = document.getElementById('f-mine');
-  if (mine && mine.checked) p.set('mine', '1');
-  return p.toString();
+  if (document.getElementById('f-mine') && document.getElementById('f-mine').checked) p.set('mine', '1');
+  if (document.getElementById('f-assigned') && document.getElementById('f-assigned').checked) p.set('assigned', '1');
+  p.set('sort', document.getElementById('f-sort') ? document.getElementById('f-sort').value : listState.sort);
+  p.set('order', document.getElementById('f-order') ? document.getElementById('f-order').value : listState.order);
+  return p;
 }
+
 async function renderCases() {
   app.innerHTML = '<div class="card"><div class="spinner"></div>加载中…</div>';
   await getFacets();
-  const opt = (arr) => arr.map(x => '<option value="' + esc(x) + '">' + esc(x) + '</option>').join('');
+  const opt = (arr, cur) => arr.map(x => `<option value="${esc(x)}" ${x === cur ? 'selected' : ''}>${esc(x)}</option>`).join('');
+  const st = listState;
   app.innerHTML = `
   <div class="card">
     <div class="row">
-      <h2 style="margin:0">案件库</h2><span class="grow"></span>
-      <button id="btn-export">导出 Excel</button>
+      <h2 style="margin:0">${st.trash ? '回收站' : '案件库'}</h2><span class="grow"></span>
+      <button id="btn-trash">${st.trash ? '返回案件库' : '回收站'}</button>
+      <button id="btn-export" ${st.trash ? 'style="display:none"' : ''}>导出 Excel</button>
       <button class="primary" onclick="location.hash='#/new'">新建案件</button>
     </div>
     <div class="row" style="margin-top:12px">
-      <input id="f-q" placeholder="搜索标题 / 现象 / 项目 / 模块…" style="min-width:260px">
-      <select id="f-project"><option value="">全部项目</option>${opt(facets.projects)}</select>
-      <select id="f-module"><option value="">全部模块</option>${opt(facets.modules)}</select>
-      <select id="f-status"><option value="">全部状态</option>
-        <option value="done">已完成</option><option value="analyzing">分析中</option>
-        <option value="preprocessed">已预处理</option><option value="error">出错</option></select>
-      <select id="f-grade"><option value="">全部分级</option><option>P0</option><option>P1</option><option>P2</option></select>
-      <label class="muted"><input type="checkbox" id="f-mine"> 只看我的</label>
+      <input id="f-q" placeholder="搜索标题 / 现象 / 项目 / 模块 / 人员…" style="min-width:240px" value="${esc(st.q)}">
+      <select id="f-project"><option value="">全部项目</option>${opt(facets.projects, st.project)}</select>
+      <select id="f-module"><option value="">全部模块</option>${opt(facets.modules, st.module)}</select>
+      <select id="f-status"><option value="">全部状态</option>${Object.entries(cat.status_labels).map(([k, v]) => `<option value="${k}" ${k === st.status ? 'selected' : ''}>${esc(v)}</option>`).join('')}</select>
+      <select id="f-grade"><option value="">全部分级</option>${['P0', 'P1', 'P2'].map(g => `<option ${g === st.grade ? 'selected' : ''}>${g}</option>`).join('')}</select>
+      <label class="muted"><input type="checkbox" id="f-mine" ${st.mine ? 'checked' : ''}> 我负责</label>
+      <label class="muted"><input type="checkbox" id="f-assigned" ${st.assigned ? 'checked' : ''}> 指派给我</label>
+      <select id="f-sort">
+        <option value="updated_at" ${st.sort === 'updated_at' ? 'selected' : ''}>按更新时间</option>
+        <option value="created_at" ${st.sort === 'created_at' ? 'selected' : ''}>按创建时间</option>
+        <option value="event_time" ${st.sort === 'event_time' ? 'selected' : ''}>按问题时间</option>
+        <option value="grade" ${st.sort === 'grade' ? 'selected' : ''}>按分级</option>
+      </select>
+      <select id="f-order"><option value="desc" ${st.order === 'desc' ? 'selected' : ''}>倒序</option><option value="asc" ${st.order === 'asc' ? 'selected' : ''}>正序</option></select>
       <button id="btn-search">搜索</button>
     </div>
   </div>
   <div class="card" id="list-box"><div class="spinner"></div>加载中…</div>`;
 
-  const doSearch = () => loadCases();
+  const doSearch = () => { st.page = 1; syncState(); loadCases(); };
   document.getElementById('btn-search').onclick = doSearch;
   document.getElementById('f-q').onkeydown = (e) => { if (e.key === 'Enter') doSearch(); };
-  for (const id of ['f-project', 'f-module', 'f-status', 'f-grade', 'f-mine'])
+  for (const id of ['f-project', 'f-module', 'f-status', 'f-grade', 'f-mine', 'f-assigned', 'f-sort', 'f-order'])
     document.getElementById(id).onchange = doSearch;
   document.getElementById('btn-export').onclick = () => {
-    const qs = filterQuery();
-    window.open('/api/cases/export.xlsx' + (qs ? '?' + qs : ''), '_blank');
+    const qs = listQuery();
+    window.open('/api/cases/export.xlsx?' + qs.toString(), '_blank');
   };
+  document.getElementById('btn-trash').onclick = () => { st.trash = !st.trash; st.page = 1; renderCases(); };
   loadCases();
+}
+
+function syncState() {
+  const st = listState;
+  for (const k of ['q', 'project', 'module', 'status', 'grade']) {
+    const el = document.getElementById('f-' + k);
+    if (el) st[k] = el.value;
+  }
+  st.mine = document.getElementById('f-mine') ? document.getElementById('f-mine').checked : st.mine;
+  st.assigned = document.getElementById('f-assigned') ? document.getElementById('f-assigned').checked : st.assigned;
+  st.sort = document.getElementById('f-sort') ? document.getElementById('f-sort').value : st.sort;
+  st.order = document.getElementById('f-order') ? document.getElementById('f-order').value : st.order;
 }
 
 async function loadCases() {
   const box = document.getElementById('list-box');
   if (!box) return;
+  const st = listState;
   box.innerHTML = '<div class="spinner"></div>加载中…';
   try {
-    const qs = filterQuery();
-    const cases = await api('/api/cases' + (qs ? '?' + qs : ''));
-    if (!cases.length) { box.innerHTML = '<div class="muted">没有符合条件的案件。点右上角「新建案件」开始。</div>'; return; }
+    const qs = listQuery();
+    qs.set('page', st.page); qs.set('page_size', st.page_size);
+    const url = st.trash ? '/api/cases/trash?' : '/api/cases?';
+    const data = await api(url + qs.toString());
+    if (!data.items.length) {
+      box.innerHTML = '<div class="muted">' + (st.trash ? '回收站是空的。' : '没有符合条件的案件。') + '</div>';
+      return;
+    }
     let rows = '';
-    for (const c of cases) {
+    for (const c of data.items) {
+      const open = '<a href="#/case/' + encodeURIComponent(c.id) + '">' + esc(c.title) + '</a>';
       rows += '<tr>'
         + '<td>' + esc(c.event_time || '-') + '</td>'
-        + '<td><a href="#/case/' + encodeURIComponent(c.id) + '">' + esc(c.title) + '</a></td>'
+        + '<td>' + open + '</td>'
         + '<td>' + esc(c.project || '-') + '</td>'
         + '<td>' + esc(c.module || '-') + '</td>'
         + '<td><span class="tag">' + esc(c.grade || 'P1') + '</span></td>'
         + '<td>' + statusTag(c.status) + '</td>'
-        + '<td>' + esc(c.owner || '-') + '</td>'
+        + '<td>' + esc(c.assignee || c.owner || '-') + '</td>'
         + '<td class="muted">' + ((c.tokens_in || 0) + (c.tokens_out || 0)) + '</td>'
-        + '<td><a class="tag brand" href="#/case/' + encodeURIComponent(c.id) + '">打开</a></td></tr>';
+        + '<td>' + (st.trash
+          ? '<button class="mini" data-restore="' + esc(c.id) + '">恢复</button>'
+            + (me.is_admin ? ' <button class="mini danger" data-hard="' + esc(c.id) + '">彻底删除</button>' : '')
+          : '<a class="tag brand" href="#/case/' + encodeURIComponent(c.id) + '">打开</a>') + '</td>'
+        + '</tr>';
     }
-    box.innerHTML = '<table><thead><tr><th>时间</th><th>标题</th><th>项目</th><th>模块</th><th>分级</th><th>状态</th><th>负责人</th><th>tokens</th><th></th></tr></thead><tbody>'
-      + rows + '</tbody></table>';
+    const pages = Math.max(1, Math.ceil(data.total / (data.page_size || 20)));
+    box.innerHTML = '<table><thead><tr><th>问题时间</th><th>标题</th><th>项目</th><th>模块</th><th>分级</th><th>状态</th><th>指派</th><th>tokens</th><th>操作</th></tr></thead><tbody>'
+      + rows + '</tbody></table>'
+      + '<div class="row pager"><span class="muted">共 ' + data.total + ' 条 · 第 ' + data.page + '/' + pages + ' 页</span><span class="grow"></span>'
+      + '<button id="pg-prev" ' + (data.page <= 1 ? 'disabled' : '') + '>上一页</button>'
+      + '<button id="pg-next" ' + (data.page >= pages ? 'disabled' : '') + '>下一页</button></div>';
+    const prev = document.getElementById('pg-prev'), next = document.getElementById('pg-next');
+    prev.onclick = () => { if (st.page > 1) { st.page--; loadCases(); } };
+    next.onclick = () => { if (st.page < pages) { st.page++; loadCases(); } };
+    box.querySelectorAll('[data-restore]').forEach(b => b.onclick = async () => {
+      try { await api('/api/cases/' + encodeURIComponent(b.dataset.restore) + '/restore', { method: 'POST' }); toast('已恢复'); loadCases(); }
+      catch (e) { toast(e.message); }
+    });
+    box.querySelectorAll('[data-hard]').forEach(b => b.onclick = async () => {
+      if (!confirm('彻底删除后无法恢复，确定？')) return;
+      try { await api('/api/cases/' + encodeURIComponent(b.dataset.hard) + '?hard=1', { method: 'DELETE' }); toast('已彻底删除'); loadCases(); }
+      catch (e) { toast(e.message); }
+    });
   } catch (e) { box.innerHTML = '<div class="notice err">加载失败：' + esc(e.message) + '</div>'; }
+}
+
+async function getFacets() {
+  try {
+    const f = await api('/api/cases/facets');
+    facets = f;
+    cat = { status_labels: f.status_labels || {}, transitions: f.transitions || {}, manual_targets: f.manual_targets || [] };
+  } catch (e) { /* ignore */ }
 }
 
 /* ---------------- new case ---------------- */
@@ -199,7 +265,8 @@ function renderNew() {
         <select id="f-grade"><option value="P1" selected>P1（有特点，需要给开发证据）</option><option value="P0">P0（高频/跨方/需复盘）</option><option value="P2">P2（一眼可见）</option></select></label>
       <label class="field"><span>项目</span><input id="f-project" list="projects" placeholder="如：项目A / 车型B"></label>
       <label class="field"><span>模块</span><input id="f-module" list="modules" placeholder="如：OTA / AEB / 流媒体"></label>
-      <label class="field"><span>版本</span><input id="f-version" placeholder="如：SOC-1.1.5_MCU-1.1.1"></label>
+      <label class="field"><span>设备版本</span><input id="f-version" placeholder="如：SOC-1.1.5_MCU-1.1.1"></label>
+      <label class="field"><span>指派给</span><select id="f-assignee"><option value="">默认自己</option></select></label>
     </div>
     <datalist id="projects"></datalist><datalist id="modules"></datalist>
     <label class="field"><span>现象描述</span><textarea id="f-symptom" placeholder="做了什么 → 预期 → 实际；复现次数；有无成功对照"></textarea></label>
@@ -217,11 +284,14 @@ function renderNew() {
     </div>
   </div>`;
 
-  getFacets().then(() => {
-    const pj = facets.projects.map(x => '<option value="' + esc(x) + '">').join('');
-    const md = facets.modules.map(x => '<option value="' + esc(x) + '">').join('');
-    document.getElementById('projects').innerHTML = pj;
-    document.getElementById('modules').innerHTML = md;
+  getFacets().then(async () => {
+    document.getElementById('projects').innerHTML = facets.projects.map(x => '<option value="' + esc(x) + '">').join('');
+    document.getElementById('modules').innerHTML = facets.modules.map(x => '<option value="' + esc(x) + '">').join('');
+    try {
+      const users = await api('/api/users');
+      document.getElementById('f-assignee').innerHTML = '<option value="">默认自己</option>'
+        + users.map(u => '<option value="' + esc(u.username) + '">' + esc(u.username) + '</option>').join('');
+    } catch (e) { /* ignore */ }
   });
 
   const drop = document.getElementById('drop');
@@ -257,9 +327,10 @@ function renderNew() {
           time_type: document.getElementById('f-timetype').value,
           project: document.getElementById('f-project').value.trim(),
           module: document.getElementById('f-module').value.trim(),
-          version: document.getElementById('f-version').value.trim(),
+          version_text: document.getElementById('f-version').value.trim(),
           symptom: document.getElementById('f-symptom').value.trim(),
           grade: document.getElementById('f-grade').value,
+          assignee: document.getElementById('f-assignee').value || undefined,
           output_mode: document.querySelector('input[name=mode]:checked').value,
         }),
       });
@@ -282,10 +353,13 @@ function renderNew() {
 
 /* ---------------- case detail ---------------- */
 async function renderCase(id) {
-  let c;
-  try { c = await api('/api/cases/' + encodeURIComponent(id)); }
-  catch (e) { app.innerHTML = '<div class="notice err">案件不存在：' + esc(e.message) + '</div>'; return; }
-  lastStatus = c.status;
+  let c, analyses = [];
+  try {
+    c = await api('/api/cases/' + encodeURIComponent(id));
+    analyses = await api('/api/cases/' + encodeURIComponent(id) + '/analyses').catch(() => []);
+  } catch (e) { app.innerHTML = '<div class="notice err">案件不存在：' + esc(e.message) + '</div>'; return; }
+  await loadCatalog();
+  getFacets();
   const p = c.preprocess || {};
   const evFiles = (p.files || []).map(f => {
     let s = f.name + '：';
@@ -295,69 +369,176 @@ async function renderCase(id) {
     return '<div class="muted">' + esc(s) + '</div>';
   }).join('');
   const u = c.usage || {};
-  const tokenKpi = `<div class="kpi">
-      <div><span class="muted">输入 tokens</span><b>${u.prompt_tokens || 0}</b></div>
-      <div><span class="muted">输出 tokens</span><b>${u.completion_tokens || 0}</b></div>
-      <div><span class="muted">AI 调用</span><b>${u.calls || 0} 次</b></div>
-    </div>`;
-  const logs = (c.logs || []).slice(-8).map(x => '<div>' + esc(x) + '</div>').join('');
-  const analyzing = c.status === 'analyzing';
+  const analyzing = !!c.active_analysis || c.status === 'analyzing';
+  const canManual = cat.transitions[c.status] || [];
+  const manualTargets = cat.manual_targets.filter(t => canManual.includes(t));
+  const statusSelect = manualTargets.length
+    ? '<select id="f-newstatus">' + manualTargets.map(t => `<option value="${t}">${esc(statusLabel(t))}</option>`).join('') + '</select><button id="btn-status">变更状态</button>'
+    : '<span class="muted">当前状态无可手动变更项</span>';
+  const files = (c.files || []).map(f =>
+    `<div class="filerow"><span>${esc(f.name)}</span><span class="muted">${(f.size / 1024).toFixed(1)} KB · ${esc(f.uploaded_by || '')} ${esc(f.uploaded_at || '')}</span><span class="grow"></span><button class="mini danger" data-del-file="${esc(f.name)}">删除</button></div>`).join('') || '<span class="muted">暂无附件</span>';
+  const comments = (c.comments || []).slice().reverse().map(x =>
+    `<div class="comment"><b>${esc(x.author)}</b> <span class="muted">${esc(x.at)}</span><p>${esc(x.content)}</p></div>`).join('') || '<span class="muted">暂无评论</span>';
+  const events = (c.events || []).slice().reverse().slice(0, 30).map(x =>
+    `<div class="event"><span class="muted">${esc(x.at)}</span> <b>${esc(x.actor)}</b> ${esc(EVENT_LABELS[x.type] || x.type)}${x.reason ? '：' + esc(x.reason) : ''}${x.file ? '：' + esc(x.file) : ''}${x.to ? ' → ' + esc(statusLabel(x.to)) : ''}</div>`).join('') || '<span class="muted">暂无动态</span>';
+  const anaRows = analyses.map(a => `<tr><td>${esc(a.started_at || '-')}</td><td>${esc(modeLabel(a.mode))}</td><td>${esc((a.provider || '') + '/' + (a.model || ''))}</td><td>${a.status === 'done' ? '<span class="tag ok">完成</span>' : a.status === 'running' ? '<span class="tag brand">进行中</span>' : '<span class="tag err">' + esc(a.error || a.status) + '</span>'}</td><td class="muted">${esc((a.summary || '').slice(0, 60))}</td><td><button class="mini" data-ana="${esc(a.id)}">查看</button></td></tr>`).join('');
 
   app.innerHTML = `
   <div class="card">
     <div class="row">
       <h2 style="margin:0">${esc(c.title)}</h2>
       ${statusTag(c.status)}
+      ${c.deleted_at ? '<span class="tag err">已删除</span>' : ''}
       <span class="grow"></span>
-      <button id="btn-pre">重新预处理</button>
-      <button class="primary" id="btn-ai-lite" ${analyzing ? 'disabled' : ''}>AI 分析（轻量·省 token）</button>
-      <button id="btn-ai-full" ${analyzing ? 'disabled' : ''}>AI 分析（完整报告）</button>
-      <button id="btn-cancel" ${analyzing ? '' : 'style="display:none"'}>取消分析</button>
+      <button id="btn-edit" ${analyzing ? 'disabled' : ''}>编辑</button>
+      ${analyzing ? '<button id="btn-cancel">取消分析</button>' : '<button class="primary" id="btn-ai-lite">AI 分析（轻量）</button><button id="btn-ai-full">AI 分析（完整报告）</button>'}
       <button id="btn-md">导出报告 .md</button>
       <button id="btn-xlsx">导出六字段 .xlsx</button>
+      ${c.deleted_at ? '<button id="btn-restore">恢复</button>' : '<button class="danger" id="btn-delete">删除</button>'}
     </div>
     <div class="muted" style="margin:8px 0">
       时间 ${esc(c.event_time)}（${c.time_type === 'device' ? '设备时间' : 'PC 时间'}） ·
       项目/模块 ${esc(c.project || '-')} / ${esc(c.module || '-')} ·
-      版本 ${esc(c.version || '-')} · 分级 ${esc(c.grade)} · ${modeLabel(c.output_mode)} ·
-      负责人 ${esc(c.owner || '-')} · 创建于 ${esc(c.created_at)}
+      设备版本 ${esc(c.version_text || '-')} · 分级 ${esc(c.grade)} · ${modeLabel(c.output_mode)} ·
+      负责人 ${esc(c.owner || '-')} · 指派 ${esc(c.assignee || '-')} · v${c.version} · 更新于 ${esc(c.updated_at || c.created_at)}
     </div>
-    ${c.symptom ? '<div style="white-space:pre-wrap">' + esc(c.symptom) + '</div>' : ''}
+    ${c.symptom ? '<div class="symptom">' + esc(c.symptom) + '</div>' : ''}
     ${c.error ? '<div class="notice err" style="margin-top:10px">' + esc(c.error) + '</div>' : ''}
+    <div class="row" style="margin-top:12px">${statusSelect}
+      <span style="width:12px"></span>
+      <select id="f-assignee2"></select><button id="btn-assign">指派</button>
+    </div>
+    <div id="edit-panel" style="display:none;margin-top:14px"></div>
   </div>
+
   <div class="card">
     <h2>预处理</h2>
-    <div class="muted">时间窗：${esc(p.window || '未生成')} · 证据 ${p.evidence_chars || 0} 字符（硬上限 16000）</div>
+    <div class="muted">时间窗：${esc(p.window || '未生成')} · 证据 ${p.evidence_chars || 0} 字符（上限 16000）</div>
     ${evFiles}
     <div style="margin-top:10px"><button id="btn-ev">查看发送给 AI 的证据</button></div>
     <pre class="evidence" id="ev-box" style="display:none"></pre>
   </div>
-  <div class="card"><h2>用量</h2>${tokenKpi}</div>
-  <div class="card"><h2>日志</h2><div class="logs" id="logs">${logs || '<span class="muted">暂无</span>'}</div></div>
-  <div id="result"></div>`;
 
-  document.getElementById('btn-pre').onclick = async () => {
-    try { toast('预处理中…'); await api('/api/cases/' + encodeURIComponent(id) + '/preprocess', { method: 'POST' }); renderCase(id); }
-    catch (e) { toast('预处理失败：' + e.message); }
+  <div class="card"><h2>用量</h2><div class="kpi">
+    <div><span class="muted">输入 tokens</span><b>${u.prompt_tokens || 0}</b></div>
+    <div><span class="muted">输出 tokens</span><b>${u.completion_tokens || 0}</b></div>
+    <div><span class="muted">AI 调用</span><b>${u.calls || 0} 次</b></div>
+    <div><span class="muted">分析次数</span><b>${analyses.length}</b></div>
+  </div></div>
+
+  <div class="card" id="result"><div class="spinner"></div></div>
+  <div class="card"><h2>历史分析</h2>${analyses.length ? '<table><thead><tr><th>时间</th><th>模式</th><th>模型</th><th>状态</th><th>结论</th><th></th></tr></thead><tbody>' + anaRows + '</tbody></table>' : '<span class="muted">暂无分析记录</span>'}</div>
+  <div class="card"><h2>附件</h2>${files}</div>
+  <div class="card"><h2>评论</h2><div id="comments">${comments}</div>
+    <div class="row" style="margin-top:10px"><input id="f-comment" placeholder="写评论…" style="flex:1"><button class="primary" id="btn-comment">发表</button></div>
+  </div>
+  <div class="card"><h2>动态</h2>${events}</div>`;
+
+  // status / assign / edit / delete / comments / files / evidence / export
+  if (document.getElementById('btn-status')) document.getElementById('btn-status').onclick = async () => {
+    const target = document.getElementById('f-newstatus').value;
+    try { await api('/api/cases/' + encodeURIComponent(id) + '/status', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ status: target }) }); toast('状态已更新'); renderCase(id); }
+    catch (e) { toast(e.message); }
   };
-  document.getElementById('btn-ai-lite').onclick = () => runAnalyze(id, 'lite');
-  document.getElementById('btn-ai-full').onclick = () => runAnalyze(id, 'full');
+  api('/api/users').then(users => {
+    const sel = document.getElementById('f-assignee2');
+    if (sel) sel.innerHTML = users.map(x => `<option value="${esc(x.username)}" ${x.username === c.assignee ? 'selected' : ''}>${esc(x.username)}</option>`).join('');
+  }).catch(() => {});
+  document.getElementById('btn-assign').onclick = async () => {
+    const sel = document.getElementById('f-assignee2');
+    try { await api('/api/cases/' + encodeURIComponent(id) + '/assign', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ assignee: sel.value }) }); toast('已指派'); renderCase(id); }
+    catch (e) { toast(e.message); }
+  };
+  document.getElementById('btn-edit').onclick = () => renderEditPanel(c, id);
   const btnCancel = document.getElementById('btn-cancel');
   if (btnCancel) btnCancel.onclick = async () => {
     try { await api('/api/cases/' + encodeURIComponent(id) + '/cancel', { method: 'POST' }); toast('已取消'); renderCase(id); }
     catch (e) { toast(e.message); }
   };
+  const aiLite = document.getElementById('btn-ai-lite');
+  if (aiLite) aiLite.onclick = () => runAnalyze(id, 'lite');
+  const aiFull = document.getElementById('btn-ai-full');
+  if (aiFull) aiFull.onclick = () => runAnalyze(id, 'full');
   document.getElementById('btn-md').onclick = () => window.open('/api/cases/' + encodeURIComponent(id) + '/report', '_blank');
   document.getElementById('btn-xlsx').onclick = () => window.open('/api/cases/' + encodeURIComponent(id) + '/report.xlsx', '_blank');
-  document.getElementById('btn-ev').onclick = async () => {
+  const del = document.getElementById('btn-delete');
+  if (del) del.onclick = async () => {
+    if (!confirm('删除后进入回收站，确定？')) return;
+    try { await api('/api/cases/' + encodeURIComponent(id), { method: 'DELETE' }); toast('已删除'); location.hash = '#/'; }
+    catch (e) { toast(e.message); }
+  };
+  const restore = document.getElementById('btn-restore');
+  if (restore) restore.onclick = async () => {
+    try { await api('/api/cases/' + encodeURIComponent(id) + '/restore', { method: 'POST' }); toast('已恢复'); renderCase(id); }
+    catch (e) { toast(e.message); }
+  };
+  const evBtn = document.getElementById('btn-ev');
+  evBtn.onclick = async () => {
     const box = document.getElementById('ev-box');
     if (box.style.display !== 'none') { box.style.display = 'none'; return; }
     try { box.textContent = await api('/api/cases/' + encodeURIComponent(id) + '/evidence'); box.style.display = 'block'; }
     catch (e) { toast('暂无证据，请先预处理'); }
   };
+  document.getElementById('btn-comment').onclick = async () => {
+    const input = document.getElementById('f-comment');
+    const content = input.value.trim();
+    if (!content) return;
+    try { await api('/api/cases/' + encodeURIComponent(id) + '/comments', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ content }) }); renderCase(id); }
+    catch (e) { toast(e.message); }
+  };
+  app.querySelectorAll('[data-del-file]').forEach(b => b.onclick = async () => {
+    if (!confirm('删除附件 ' + b.dataset.delFile + '？')) return;
+    try { await api('/api/cases/' + encodeURIComponent(id) + '/files?name=' + encodeURIComponent(b.dataset.delFile), { method: 'DELETE' }); renderCase(id); }
+    catch (e) { toast(e.message); }
+  });
+  app.querySelectorAll('[data-ana]').forEach(b => b.onclick = async () => {
+    try { const rec = await api('/api/cases/' + encodeURIComponent(id) + '/analyses/' + encodeURIComponent(b.dataset.ana)); renderResult(rec.result || {}, '历史分析 · ' + (rec.started_at || '')); }
+    catch (e) { toast(e.message); }
+  });
 
-  if (c.result) renderResult(c.result);
+  if (c.result) renderResult(c.result, '最新分析');
+  else document.getElementById('result').innerHTML = '<div class="muted">还没有分析结果，点右上角「AI 分析」。</div>';
   if (analyzing) startPoll(id);
+}
+
+function renderEditPanel(c, id) {
+  const panel = document.getElementById('edit-panel');
+  if (panel.style.display !== 'none') { panel.style.display = 'none'; return; }
+  panel.style.display = 'block';
+  panel.innerHTML = `
+    <div class="notice">编辑会更新案件内容（版本号会 +1）；分析中不可编辑。</div>
+    <div class="grid2">
+      <label class="field"><span>标题</span><input id="e-title" value="${esc(c.title)}"></label>
+      <label class="field"><span>问题时间</span><input id="e-time" value="${esc(c.event_time)}"></label>
+      <label class="field"><span>时间口径</span><select id="e-timetype"><option value="pc" ${c.time_type === 'pc' ? 'selected' : ''}>PC 时间</option><option value="device" ${c.time_type === 'device' ? 'selected' : ''}>设备时间</option></select></label>
+      <label class="field"><span>分级</span><select id="e-grade">${['P0', 'P1', 'P2'].map(g => `<option ${g === c.grade ? 'selected' : ''}>${g}</option>`).join('')}</select></label>
+      <label class="field"><span>项目</span><input id="e-project" value="${esc(c.project || '')}"></label>
+      <label class="field"><span>模块</span><input id="e-module" value="${esc(c.module || '')}"></label>
+      <label class="field"><span>设备版本</span><input id="e-version" value="${esc(c.version_text || '')}"></label>
+      <label class="field"><span>输出模式</span><select id="e-mode"><option value="lite" ${c.output_mode !== 'full' ? 'selected' : ''}>轻量</option><option value="full" ${c.output_mode === 'full' ? 'selected' : ''}>完整报告</option></select></label>
+    </div>
+    <label class="field"><span>现象描述</span><textarea id="e-symptom">${esc(c.symptom || '')}</textarea></label>
+    <div class="row"><button class="primary" id="e-save">保存</button><button id="e-cancel">取消</button><span class="muted" id="e-msg"></span></div>`;
+  document.getElementById('e-cancel').onclick = () => { panel.style.display = 'none'; };
+  document.getElementById('e-save').onclick = async () => {
+    const body = {
+      version: c.version,
+      title: document.getElementById('e-title').value.trim(),
+      event_time: document.getElementById('e-time').value.trim(),
+      time_type: document.getElementById('e-timetype').value,
+      grade: document.getElementById('e-grade').value,
+      project: document.getElementById('e-project').value.trim(),
+      module: document.getElementById('e-module').value.trim(),
+      version_text: document.getElementById('e-version').value.trim(),
+      output_mode: document.getElementById('e-mode').value,
+      symptom: document.getElementById('e-symptom').value.trim(),
+    };
+    try { await api('/api/cases/' + encodeURIComponent(id), { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }); toast('已保存'); renderCase(id); }
+    catch (e) {
+      if (e.status === 409) { toast('案件已被他人修改，正在刷新'); renderCase(id); }
+      else { document.getElementById('e-msg').textContent = e.message; }
+    }
+  };
 }
 
 async function runAnalyze(id, mode) {
@@ -367,26 +548,29 @@ async function runAnalyze(id, mode) {
       body: JSON.stringify({ output_mode: mode }),
     });
     toast('已开始' + (mode === 'full' ? '完整报告' : '轻量') + '分析…');
-    lastStatus = '';
     renderCase(id);
   } catch (e) { toast(e.message); }
 }
 
 function startPoll(id) {
   stopPoll();
+  let last = '';
   pollTimer = setInterval(async () => {
     try {
       const c = await api('/api/cases/' + encodeURIComponent(id));
-      if (c.status !== lastStatus) { lastStatus = c.status; renderCase(id); }
-      if (c.status !== 'analyzing') stopPoll();
+      const key = (c.active_analysis || '') + '|' + c.status;
+      if (key !== last) { last = key; renderCase(id); }
+      if (!c.active_analysis && c.status !== 'analyzing') stopPoll();
     } catch (e) { stopPoll(); }
   }, 2000);
 }
 
-/* ---------------- result ---------------- */
-function renderResult(r) {
+/* ---------------- result render ---------------- */
+function renderResult(r, title) {
+  const box = document.getElementById('result');
+  if (!box) return;
   const b = r.boundary || {};
-  let html = '<div class="card"><h2>分析结果</h2>'
+  let html = '<h2>' + esc(title || '分析结果') + '</h2>'
     + '<div class="boundary"><div class="big">' + esc(b.conclusion || r.summary || '') + '</div>'
     + '<div class="muted">定界层：' + esc(b.layer || '-') + ' · 归属：' + esc(b.side || '-') + (b.confidence ? ' · 置信度 ' + esc(b.confidence) : '') + '</div></div>';
   const tl = r.timeline || [];
@@ -401,9 +585,7 @@ function renderResult(r) {
   }
   const conf = r.confirmed_by_test || [];
   if (conf.length) html += '<h3 style="margin-top:18px">测试已确认</h3><ul>' + conf.map(x => '<li>' + esc(x) + '</li>').join('') + '</ul>';
-  if (r.suspected_mechanism) {
-    html += '<h3 style="margin-top:18px">疑似机制（待开发确认）</h3><div class="boundary" style="border-left-color:#b45309;background:#fffaf0">' + esc(r.suspected_mechanism) + '</div>';
-  }
+  if (r.suspected_mechanism) html += '<h3 style="margin-top:18px">疑似机制（待开发确认）</h3><div class="boundary" style="border-left-color:#b45309;background:#fffaf0">' + esc(r.suspected_mechanism) + '</div>';
   const pending = r.pending || [];
   if (pending.length) {
     html += '<h3 style="margin-top:18px">待确认项</h3><table><thead><tr><th>待确认</th><th style="width:90px">找谁</th><th>怎么验证</th></tr></thead><tbody>'
@@ -416,8 +598,7 @@ function renderResult(r) {
       + '<button id="btn-copy">复制交接单</button>';
   }
   if (r.report_md) html += '<h3 style="margin-top:18px">完整报告（markdown）</h3><div class="md">' + md(r.report_md) + '</div>';
-  html += '</div>';
-  document.getElementById('result').innerHTML = html;
+  box.innerHTML = html;
   const cp = document.getElementById('btn-copy');
   if (cp) cp.onclick = () => { navigator.clipboard.writeText(r.handoff || ''); toast('已复制'); };
 }
@@ -494,16 +675,13 @@ async function renderSettings() {
     · 每个账号有独立的 Key、模型、技能目录；同事的配置互不影响。<br>
     · 模型下拉框默认是各厂商参考列表；点「从厂商获取模型列表」会调用厂商 <code>/models</code> 接口拿真实列表（需要 Key 可用）。<br>
     · 单次分析有硬限制：证据 16000 字符、max_tokens 1300/2600、超时 240 秒自动停止，不需要手动配。<br>
-    · 案件页「取消分析」可随时中止；超时后状态会标为出错。
+    · 案件页支持编辑 / 删除（回收站）/ 状态流转 / 指派 / 评论；分析中不可编辑。
   </div>`;
 
   const provSelect = document.getElementById('c-provider');
   const note = document.getElementById('prov-note');
   const modelList = document.getElementById('model-list');
-
-  function fillModels(list) {
-    modelList.innerHTML = (list || []).map(m => '<option value="' + esc(m) + '">').join('');
-  }
+  function fillModels(list) { modelList.innerHTML = (list || []).map(m => '<option value="' + esc(m) + '">').join(''); }
   function showNote(p) {
     note.innerHTML = esc(p.note || '') + (p.key_hint ? ' · Key 格式：' + esc(p.key_hint) : '')
       + (p.docs ? ' · <a href="' + esc(p.docs) + '" target="_blank">文档</a>' : '');

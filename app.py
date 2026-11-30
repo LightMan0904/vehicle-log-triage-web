@@ -1,18 +1,24 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Local web app for the vehicle-log-triage skill: multi-provider AI, per-user settings, case library."""
+"""Local web app for the vehicle-log-triage skill: multi-provider AI, per-user settings, case library.
+
+v0.2 adds: case edit/soft-delete/restore, status workflow, assignee, comments/events,
+attachment management, pagination/sorting, analysis history & retry, stale-job recovery.
+"""
 import hashlib
 import json
 import os
 import re
 import secrets
+import shutil
 import sys
 import threading
 import time
+from collections import defaultdict
 from datetime import datetime
 
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse, PlainTextResponse
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 
 import ai
@@ -35,14 +41,47 @@ DEFAULT_SETTINGS = {
     'mock': False,
 }
 
+STATUS_LABELS = {
+    'created': '新建', 'preprocessed': '已预处理', 'analyzing': '分析中',
+    'done': '已分析', 'dev_confirm': '待开发确认', 'fixed': '已修复',
+    'verified': '已验证', 'closed': '已关闭', 'suspended': '挂起',
+    'cancelled': '已取消', 'error': '出错',
+}
+
+# current -> allowed next states. SYSTEM states are set by the server; MANUAL are user-driven.
+TRANSITIONS = {
+    'created': ['preprocessed', 'cancelled'],
+    'preprocessed': ['analyzing', 'cancelled'],
+    'analyzing': ['done', 'error', 'cancelled'],
+    'done': ['dev_confirm', 'fixed', 'verified', 'closed', 'suspended'],
+    'dev_confirm': ['fixed', 'suspended', 'closed'],
+    'fixed': ['verified', 'dev_confirm', 'closed'],
+    'verified': ['closed', 'dev_confirm'],
+    'closed': ['done'],
+    'suspended': ['done', 'closed'],
+    'cancelled': ['preprocessed', 'done'],
+    'error': ['preprocessed', 'analyzing', 'cancelled'],
+}
+MANUAL_TARGETS = {'done', 'dev_confirm', 'fixed', 'verified', 'closed', 'suspended'}
+SORTABLE = {'created_at', 'updated_at', 'event_time', 'grade', 'status', 'title'}
+MAX_UPLOAD_MB = 200
+MAX_FILES = 20
+MAX_COMMENT_LEN = 2000
+EVENT_CAP = 300
+
 SESSIONS = {}  # token -> username (in-memory; restart = re-login)
 SESSION_DAYS = 7
+_case_locks = defaultdict(threading.Lock)
 
 app = FastAPI(title='车载日志问题定位控制台')
 app.mount('/static', StaticFiles(directory=STATIC), name='static')
 
 
-# ---------------- storage helpers ----------------
+# ---------------- basic helpers ----------------
+def now_str():
+    return datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+
+
 def load_json(path, default):
     try:
         return json.load(open(path, encoding='utf-8'))
@@ -74,6 +113,7 @@ def public_user(username, user):
     s.update(user.get('settings') or {})
     return {
         'username': username,
+        'is_admin': bool(user.get('is_admin')),
         'provider': s['provider'],
         'model': s['model'],
         'base_url': s['base_url'],
@@ -82,6 +122,11 @@ def public_user(username, user):
         'has_key': bool(s['api_key']),
         'api_key_masked': ('%s****%s' % (s['api_key'][:6], s['api_key'][-4:])) if s.get('api_key') else '',
     }
+
+
+def is_admin(username):
+    u = load_users().get(username) or {}
+    return bool(u.get('is_admin'))
 
 
 def set_session(response, username):
@@ -110,21 +155,6 @@ def user_settings(username):
     return s
 
 
-def case_dir(cid):
-    return os.path.join(CASES_DIR, cid)
-
-
-def load_case(cid):
-    p = os.path.join(case_dir(cid), 'case.json')
-    if not os.path.exists(p):
-        raise HTTPException(404, '案件不存在')
-    return load_json(p, {})
-
-
-def save_case(case):
-    save_json(os.path.join(case_dir(case['id']), 'case.json'), case)
-
-
 def kind_of(name):
     ext = os.path.splitext(name)[1].lower()
     if ext == '.rtf':
@@ -136,6 +166,140 @@ def kind_of(name):
     return 'other'
 
 
+# ---------------- case storage ----------------
+def case_dir(cid):
+    return os.path.join(CASES_DIR, cid)
+
+
+def _normalize_case(c):
+    ver = c.get('version')
+    if not isinstance(ver, int):
+        if ver and not c.get('version_text'):
+            c['version_text'] = str(ver)
+        c['version'] = 1
+    c.setdefault('updated_at', c.get('created_at') or now_str())
+    c.setdefault('deleted_at', None)
+    c.setdefault('deleted_by', None)
+    c.setdefault('assignee', c.get('owner'))
+    c.setdefault('status_history', [])
+    c.setdefault('events', [])
+    c.setdefault('comments', [])
+    c.setdefault('analysis_ids', [])
+    c.setdefault('active_analysis', None)
+    c.setdefault('version_text', '')
+    c.setdefault('logs', [])
+    if c.get('status') not in STATUS_LABELS:
+        c['status'] = 'created'
+    return c
+
+
+def load_case(cid):
+    p = os.path.join(case_dir(cid), 'case.json')
+    if not os.path.exists(p):
+        raise HTTPException(404, '案件不存在')
+    return _normalize_case(load_json(p, {}))
+
+
+def save_case(case):
+    save_json(os.path.join(case_dir(case['id']), 'case.json'), case)
+
+
+def mutate_case(cid, fn):
+    """Read-modify-write one case under a per-case lock, bumping version."""
+    with _case_locks[cid]:
+        case = load_case(cid)
+        fn(case)
+        case['version'] = int(case.get('version') or 0) + 1
+        case['updated_at'] = now_str()
+        save_case(case)
+        return case
+
+
+def add_event(case, actor, type_, **payload):
+    ev = {'id': secrets.token_hex(6), 'type': type_, 'actor': actor or 'system', 'at': now_str()}
+    ev.update({k: v for k, v in payload.items() if v is not None})
+    case.setdefault('events', []).append(ev)
+    if len(case['events']) > EVENT_CAP:
+        case['events'] = case['events'][-EVENT_CAP:]
+    return ev
+
+
+# ---------------- analysis records ----------------
+def analyses_dir(cid):
+    p = os.path.join(case_dir(cid), 'analyses')
+    os.makedirs(p, exist_ok=True)
+    return p
+
+
+def load_analysis(cid, aid):
+    p = os.path.join(analyses_dir(cid), aid + '.json')
+    if not os.path.exists(p):
+        raise HTTPException(404, '分析记录不存在')
+    return load_json(p, {})
+
+
+def save_analysis(cid, rec):
+    save_json(os.path.join(analyses_dir(cid), rec['id'] + '.json'), rec)
+
+
+def update_analysis(cid, aid, **fields):
+    try:
+        rec = load_analysis(cid, aid)
+    except HTTPException:
+        return
+    rec.update(fields)
+    save_analysis(cid, rec)
+
+
+def list_analyses(cid):
+    out = []
+    for name in os.listdir(analyses_dir(cid)):
+        if not name.endswith('.json'):
+            continue
+        rec = load_json(os.path.join(analyses_dir(cid), name), {})
+        if not rec:
+            continue
+        out.append({
+            'id': rec.get('id'), 'mode': rec.get('mode'), 'provider': rec.get('provider'),
+            'model': rec.get('model'), 'status': rec.get('status'), 'created_by': rec.get('created_by'),
+            'started_at': rec.get('started_at'), 'finished_at': rec.get('finished_at'),
+            'duration_ms': rec.get('duration_ms'), 'usage': rec.get('usage'),
+            'error': rec.get('error'), 'summary': ((rec.get('result') or {}).get('boundary') or {}).get('conclusion')
+            or (rec.get('result') or {}).get('summary'),
+        })
+    out.sort(key=lambda x: x.get('started_at') or '', reverse=True)
+    return out
+
+
+def finish_running_analyses(cid, status, error=None):
+    for brief in list_analyses(cid):
+        if brief.get('status') == 'running':
+            update_analysis(cid, brief['id'], status=status, finished_at=now_str(),
+                            error=error or brief.get('error'))
+
+
+def cancel_running(cid, actor):
+    """Cancel an in-flight analysis (case + analysis records) if any."""
+    case = load_case(cid)
+    aid = case.get('active_analysis')
+    if not aid and case.get('status') != 'analyzing':
+        return False
+
+    def fn(c):
+        c['active_analysis'] = None
+        if c.get('status') == 'analyzing':
+            c['status'] = 'cancelled'
+            c.setdefault('status_history', []).append(
+                {'from': 'analyzing', 'to': 'cancelled', 'by': actor, 'at': now_str(), 'reason': '取消分析'})
+        add_event(c, actor, 'analyze_cancel', analysis_id=aid)
+    mutate_case(cid, fn)
+    if aid:
+        update_analysis(cid, aid, status='cancelled', finished_at=now_str(), error='用户取消')
+    else:
+        finish_running_analyses(cid, 'cancelled', '用户取消')
+    return True
+
+
 # ---------------- auth ----------------
 @app.post('/api/auth/register')
 async def register(req: Request):
@@ -144,21 +308,22 @@ async def register(req: Request):
     password = body.get('password') or ''
     if not re.fullmatch(r'[a-zA-Z0-9_\u4e00-\u9fa5]{2,20}', username):
         raise HTTPException(400, '用户名需 2~20 位（字母/数字/下划线/中文）')
-    if len(password) < 4:
-        raise HTTPException(400, '密码至少 4 位')
+    if len(password) < 6:
+        raise HTTPException(400, '密码至少 6 位')
     users = load_users()
     if username in users:
         raise HTTPException(400, '用户名已存在')
     salt = secrets.token_hex(8)
+    first = len(users) == 0
     users[username] = {
         'salt': salt,
         'password': hash_pw(password, salt),
-        'created_at': datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
+        'is_admin': first,
+        'created_at': now_str(),
         'settings': dict(DEFAULT_SETTINGS),
     }
     save_users(users)
-    from fastapi.responses import JSONResponse
-    resp = JSONResponse({'ok': True, 'username': username})
+    resp = JSONResponse({'ok': True, 'username': username, 'is_admin': first})
     return set_session(resp, username)
 
 
@@ -171,8 +336,7 @@ async def login(req: Request):
     u = users.get(username)
     if not u or hash_pw(password, u.get('salt', '00')) != u.get('password'):
         raise HTTPException(401, '用户名或密码错误')
-    from fastapi.responses import JSONResponse
-    resp = JSONResponse({'ok': True, 'username': username})
+    resp = JSONResponse({'ok': True, 'username': username, 'is_admin': bool(u.get('is_admin'))})
     return set_session(resp, username)
 
 
@@ -180,7 +344,6 @@ async def login(req: Request):
 async def logout(req: Request):
     token = req.cookies.get('sid')
     SESSIONS.pop(token, None)
-    from fastapi.responses import JSONResponse
     resp = JSONResponse({'ok': True})
     resp.delete_cookie('sid')
     return resp
@@ -217,18 +380,14 @@ async def save_settings(request: Request):
 
 @app.get('/api/providers')
 def providers():
-    out = []
-    for pid, p in ai.PROVIDERS.items():
-        out.append({
-            'id': pid, 'label': p['label'], 'base_url': p['base_url'], 'kind': p['kind'],
-            'models': p['models'], 'note': p['note'], 'key_hint': p['key_hint'], 'docs': p['docs'],
-        })
-    return out
+    return [{
+        'id': pid, 'label': p['label'], 'base_url': p['base_url'], 'kind': p['kind'],
+        'models': p['models'], 'note': p['note'], 'key_hint': p['key_hint'], 'docs': p['docs'],
+    } for pid, p in ai.PROVIDERS.items()]
 
 
 @app.post('/api/me/models')
 async def models(request: Request):
-    """Try the provider's real /models endpoint; fall back to the reference list."""
     username = require_user(request)
     body = await request.json()
     s = user_settings(username)
@@ -263,36 +422,48 @@ async def test_model(request: Request):
         return {'ok': False, 'error': str(e)}
 
 
-# ---------------- cases ----------------
+@app.get('/api/users')
+def users_list(request: Request):
+    require_user(request)
+    users = load_users()
+    return [{'username': u, 'is_admin': bool(v.get('is_admin'))} for u, v in sorted(users.items())]
+
+
+# ---------------- case query helpers ----------------
 def case_brief(c):
     u = c.get('usage') or {}
     return {
         'id': c.get('id'), 'title': c.get('title'), 'event_time': c.get('event_time'),
         'time_type': c.get('time_type'), 'project': c.get('project'), 'module': c.get('module'),
-        'grade': c.get('grade'), 'status': c.get('status'), 'output_mode': c.get('output_mode'),
-        'owner': c.get('owner'), 'created_at': c.get('created_at'),
+        'version_text': c.get('version_text') or '',
+        'grade': c.get('grade'), 'status': c.get('status'), 'status_label': STATUS_LABELS.get(c.get('status'), c.get('status')),
+        'output_mode': c.get('output_mode'), 'owner': c.get('owner'), 'assignee': c.get('assignee'),
+        'created_at': c.get('created_at'), 'updated_at': c.get('updated_at'),
+        'deleted_at': c.get('deleted_at'), 'version': c.get('version'),
         'tokens_in': u.get('prompt_tokens', 0), 'tokens_out': u.get('completion_tokens', 0),
         'summary': ((c.get('result') or {}).get('boundary') or {}).get('conclusion')
                    or (c.get('result') or {}).get('summary', ''),
     }
 
 
-@app.get('/api/cases')
-def list_cases(request: Request, q: str = '', project: str = '', module: str = '',
-               status: str = '', grade: str = '', mine: int = 0):
-    username = require_user(request)
+def query_cases(username, q='', project='', module='', status='', grade='', mine=0,
+                assigned=0, deleted=False):
     items = []
     for cid in os.listdir(CASES_DIR):
         p = os.path.join(CASES_DIR, cid, 'case.json')
         if not os.path.exists(p):
             continue
         try:
-            c = load_json(p, {})
+            c = _normalize_case(load_json(p, {}))
         except Exception:
             continue
         if not c:
             continue
+        if bool(c.get('deleted_at')) != deleted:
+            continue
         if mine and c.get('owner') != username:
+            continue
+        if assigned and c.get('assignee') != username:
             continue
         if project and c.get('project') != project:
             continue
@@ -304,44 +475,85 @@ def list_cases(request: Request, q: str = '', project: str = '', module: str = '
             continue
         if q:
             ql = q.lower()
-            hay = ' '.join(str(c.get(k) or '') for k in ('title', 'symptom', 'project', 'module', 'id', 'owner')).lower()
+            hay = ' '.join(str(c.get(k) or '') for k in ('title', 'symptom', 'project', 'module', 'id', 'owner', 'assignee')).lower()
             if ql not in hay:
                 continue
-        items.append(case_brief(c))
-    items.sort(key=lambda x: x.get('created_at') or '', reverse=True)
+        items.append(c)
     return items
+
+
+def sort_cases(items, sort='updated_at', order='desc'):
+    key = sort if sort in SORTABLE else 'updated_at'
+    reverse = order != 'asc'
+    items.sort(key=lambda c: str(c.get(key) or ''), reverse=reverse)
+    return items
+
+
+# ---------------- cases: list / facets / export ----------------
+@app.get('/api/cases')
+def list_cases(request: Request, q: str = '', project: str = '', module: str = '',
+               status: str = '', grade: str = '', mine: int = 0, assigned: int = 0,
+               page: int = 0, page_size: int = 20, sort: str = 'updated_at', order: str = 'desc'):
+    username = require_user(request)
+    items = sort_cases(query_cases(username, q, project, module, status, grade, mine, assigned, deleted=False),
+                       sort, order)
+    total = len(items)
+    if page and page > 0:
+        size = max(1, min(100, page_size))
+        start = (page - 1) * size
+        items = items[start:start + size]
+    else:
+        size = total or 0
+    return {'items': [case_brief(c) for c in items], 'total': total,
+            'page': page or 1, 'page_size': size or len(items)}
+
+
+@app.get('/api/cases/trash')
+def trash_cases(request: Request, page: int = 1, page_size: int = 20):
+    username = require_user(request)
+    admin = is_admin(username)
+    items = query_cases(username, deleted=True)
+    if not admin:
+        items = [c for c in items if c.get('owner') == username]
+    items = sort_cases(items, 'updated_at', 'desc')
+    total = len(items)
+    size = max(1, min(100, page_size))
+    items = items[(max(1, page) - 1) * size:max(1, page) * size]
+    return {'items': [case_brief(c) for c in items], 'total': total,
+            'page': max(1, page), 'page_size': size}
 
 
 @app.get('/api/cases/facets')
 def facets(request: Request):
     require_user(request)
     projects, modules, statuses = set(), set(), set()
-    for cid in os.listdir(CASES_DIR):
-        p = os.path.join(CASES_DIR, cid, 'case.json')
-        if not os.path.exists(p):
-            continue
-        c = load_json(p, {})
+    for c in query_cases(current_user(request)):
         if c.get('project'):
             projects.add(c['project'])
         if c.get('module'):
             modules.add(c['module'])
         if c.get('status'):
             statuses.add(c['status'])
-    return {'projects': sorted(projects), 'modules': sorted(modules), 'statuses': sorted(statuses)}
+    return {'projects': sorted(projects), 'modules': sorted(modules),
+            'statuses': sorted(statuses),
+            'status_labels': STATUS_LABELS,
+            'transitions': TRANSITIONS, 'manual_targets': sorted(MANUAL_TARGETS)}
 
 
 @app.get('/api/cases/export.xlsx')
 def export_cases(request: Request, q: str = '', project: str = '', module: str = '',
-                 status: str = '', grade: str = '', mine: int = 0):
-    require_user(request)
-    rows = list_cases(request, q=q, project=project, module=module, status=status, grade=grade, mine=mine)
+                 status: str = '', grade: str = '', mine: int = 0, assigned: int = 0):
+    username = require_user(request)
+    items = sort_cases(query_cases(username, q, project, module, status, grade, mine, assigned, deleted=False),
+                       'updated_at', 'desc')
     from openpyxl import Workbook
     from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+    from openpyxl.utils import get_column_letter
     wb = Workbook()
     ws = wb.active
     ws.title = '问题案件'
     headers = ['案件ID', '标题', '项目', '模块', '问题时间', '时间口径', '分级', '状态',
-               '负责人', '创建时间', '输入tokens', '输出tokens', '结论/定界']
+               '负责人', '当前指派', '创建时间', '更新时间', '输入tokens', '输出tokens', '结论/定界']
     ws.append(headers)
     thin = Side(style='thin', color='C9C9C9')
     border = Border(left=thin, right=thin, top=thin, bottom=thin)
@@ -351,14 +563,14 @@ def export_cases(request: Request, q: str = '', project: str = '', module: str =
         cell.fill = PatternFill('solid', fgColor='FBE5E5')
         cell.alignment = Alignment(wrap_text=True, vertical='center', horizontal='center')
         cell.border = border
-    for r in rows:
-        ws.append([r['id'], r['title'], r.get('project') or '', r.get('module') or '',
-                   r.get('event_time') or '', '设备时间' if r.get('time_type') == 'device' else 'PC时间',
-                   r.get('grade') or '', r.get('status') or '', r.get('owner') or '',
-                   r.get('created_at') or '', r.get('tokens_in') or 0, r.get('tokens_out') or 0,
-                   (r.get('summary') or '')[:300]])
-    widths = [30, 30, 14, 14, 20, 10, 8, 12, 10, 20, 10, 10, 60]
-    from openpyxl.utils import get_column_letter
+    for c in items:
+        b = case_brief(c)
+        ws.append([b['id'], b['title'], b.get('project') or '', b.get('module') or '',
+                   b.get('event_time') or '', '设备时间' if b.get('time_type') == 'device' else 'PC时间',
+                   b.get('grade') or '', b.get('status_label') or '', b.get('owner') or '',
+                   b.get('assignee') or '', b.get('created_at') or '', b.get('updated_at') or '',
+                   b.get('tokens_in') or 0, b.get('tokens_out') or 0, (b.get('summary') or '')[:300]])
+    widths = [30, 30, 14, 14, 20, 10, 8, 12, 10, 10, 20, 20, 10, 10, 60]
     for i, w in enumerate(widths, start=1):
         ws.column_dimensions[get_column_letter(i)].width = w
     for row in ws.iter_rows(min_row=2):
@@ -372,6 +584,7 @@ def export_cases(request: Request, q: str = '', project: str = '', module: str =
     return FileResponse(out, filename='cases-export.xlsx')
 
 
+# ---------------- cases: create / update / delete ----------------
 @app.post('/api/cases')
 async def create_case(request: Request):
     username = require_user(request)
@@ -383,6 +596,7 @@ async def create_case(request: Request):
     cid = stamp + ('-' + slug if slug else '')
     os.makedirs(os.path.join(CASES_DIR, cid, 'raw'), exist_ok=True)
     os.makedirs(os.path.join(CASES_DIR, cid, 'txt'), exist_ok=True)
+    assignee = (body.get('assignee') or '').strip() or username
     case = {
         'id': cid,
         'title': (body.get('title') or '').strip(),
@@ -390,78 +604,300 @@ async def create_case(request: Request):
         'time_type': body.get('time_type') or 'pc',
         'project': (body.get('project') or '').strip(),
         'module': (body.get('module') or '').strip(),
-        'version': (body.get('version') or '').strip(),
+        'version': 1,
+        'version_text': str(body.get('version_text') or body.get('version') or '').strip(),
+        'owner': username,
+        'assignee': assignee,
+        'created_at': now_str(),
+        'updated_at': now_str(),
+        'deleted_at': None,
+        'deleted_by': None,
+        'status': 'created',
+        'status_history': [{'from': None, 'to': 'created', 'by': username, 'at': now_str(), 'reason': '创建案件'}],
+        'events': [],
+        'comments': [],
+        'analysis_ids': [],
+        'active_analysis': None,
+        'files': [],
+        'result': None,
+        'preprocess': None,
+        'usage': {'prompt_tokens': 0, 'completion_tokens': 0, 'calls': 0},
+        'output_mode': body.get('output_mode') or 'lite',
+        'logs': [],
         'symptom': (body.get('symptom') or '').strip(),
         'grade': body.get('grade') or 'P1',
-        'output_mode': body.get('output_mode') or 'lite',
-        'owner': username,
-        'files': [],
-        'status': 'created',
-        'created_at': datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
-        'logs': [],
-        'result': None,
-        'usage': {'prompt_tokens': 0, 'completion_tokens': 0, 'calls': 0},
     }
+    add_event(case, username, 'create', title=case['title'])
     save_case(case)
     return case
 
 
+@app.patch('/api/cases/{cid}')
+async def update_case(cid: str, request: Request):
+    username = require_user(request)
+    body = await request.json()
+    case = load_case(cid)
+    if case.get('deleted_at'):
+        raise HTTPException(400, '案件已删除，请先恢复')
+    if case.get('status') == 'analyzing':
+        raise HTTPException(409, '分析中不能编辑，请先取消分析')
+    if 'version' in body and int(body['version']) != int(case.get('version') or 0):
+        raise HTTPException(409, '案件已被他人修改，请刷新后重试')
+    changed = {}
+
+    def fn(c):
+        for k in ('title', 'event_time', 'time_type', 'project', 'module', 'symptom', 'grade', 'output_mode'):
+            if k in body and body[k] is not None and str(body[k]).strip() != str(c.get(k) or '').strip():
+                changed[k] = body[k]
+                c[k] = str(body[k]).strip()
+        if 'version_text' in body and body['version_text'] is not None:
+            changed['version_text'] = body['version_text']
+            c['version_text'] = str(body['version_text']).strip()
+        if 'assignee' in body and body['assignee']:
+            target = str(body['assignee']).strip()
+            if target not in load_users():
+                raise HTTPException(400, '指派用户不存在')
+            if target != c.get('assignee'):
+                changed['assignee'] = target
+                c['assignee'] = target
+        if changed:
+            add_event(c, username, 'update', fields=changed)
+
+    return mutate_case(cid, fn)
+
+
+@app.post('/api/cases/{cid}/assign')
+async def assign_case(cid: str, request: Request):
+    username = require_user(request)
+    body = await request.json()
+    target = (body.get('assignee') or '').strip()
+    if target not in load_users():
+        raise HTTPException(400, '指派用户不存在')
+    case = load_case(cid)
+    if case.get('deleted_at'):
+        raise HTTPException(400, '案件已删除')
+    if case.get('status') == 'analyzing':
+        raise HTTPException(409, '分析中不能指派')
+
+    def fn(c):
+        old = c.get('assignee')
+        c['assignee'] = target
+        add_event(c, username, 'assign', assignee=target, previous=old)
+    return mutate_case(cid, fn)
+
+
+@app.delete('/api/cases/{cid}')
+def delete_case(cid: str, request: Request, hard: int = 0):
+    username = require_user(request)
+    case = load_case(cid)
+    if hard:
+        if not is_admin(username):
+            raise HTTPException(403, '只有管理员可以彻底删除')
+        if case.get('status') == 'analyzing':
+            cancel_running(cid, username)
+        shutil.rmtree(case_dir(cid), ignore_errors=True)
+        return {'ok': True, 'hard': True}
+    if case.get('owner') != username and not is_admin(username):
+        raise HTTPException(403, '只有负责人或管理员可以删除')
+    if case.get('deleted_at'):
+        return {'ok': True}
+    if case.get('status') == 'analyzing':
+        cancel_running(cid, username)
+
+    def fn(c):
+        c['deleted_at'] = now_str()
+        c['deleted_by'] = username
+        add_event(c, username, 'delete')
+    mutate_case(cid, fn)
+    return {'ok': True}
+
+
+@app.post('/api/cases/{cid}/restore')
+def restore_case(cid: str, request: Request):
+    username = require_user(request)
+    case = load_case(cid)
+    if not case.get('deleted_at'):
+        return {'ok': True}
+    if case.get('owner') != username and not is_admin(username):
+        raise HTTPException(403, '只有负责人或管理员可以恢复')
+
+    def fn(c):
+        c['deleted_at'] = None
+        c['deleted_by'] = None
+        add_event(c, username, 'restore')
+    return mutate_case(cid, fn)
+
+
+@app.post('/api/cases/{cid}/status')
+async def set_status(cid: str, request: Request):
+    username = require_user(request)
+    body = await request.json()
+    target = body.get('status')
+    reason = (body.get('reason') or '').strip()
+    case = load_case(cid)
+    if case.get('deleted_at'):
+        raise HTTPException(400, '案件已删除')
+    if target not in MANUAL_TARGETS:
+        raise HTTPException(400, '不允许手动设置为 %s' % target)
+    cur = case.get('status')
+    if target not in TRANSITIONS.get(cur, []):
+        raise HTTPException(400, '不允许从「%s」变更为「%s」' % (
+            STATUS_LABELS.get(cur, cur), STATUS_LABELS.get(target, target)))
+    if case.get('status') == 'analyzing':
+        raise HTTPException(409, '分析中不能变更状态')
+
+    def fn(c):
+        c['status'] = target
+        c.setdefault('status_history', []).append(
+            {'from': cur, 'to': target, 'by': username, 'at': now_str(), 'reason': reason})
+        add_event(c, username, 'status', **{'from': cur, 'to': target, 'reason': reason})
+    return mutate_case(cid, fn)
+
+
+# ---------------- files ----------------
 @app.post('/api/cases/{cid}/upload')
 async def upload(cid: str, req: Request, name: str):
-    require_user(req)
+    username = require_user(req)
     case = load_case(cid)
+    if case.get('deleted_at'):
+        raise HTTPException(400, '案件已删除')
     if not name or '/' in name or '\\' in name:
         raise HTTPException(400, 'bad file name')
     data = await req.body()
     if not data:
         raise HTTPException(400, 'empty file')
+    if len(data) > MAX_UPLOAD_MB * 1024 * 1024:
+        raise HTTPException(400, '文件超过 %d MB 限制' % MAX_UPLOAD_MB)
+    if len(case.get('files') or []) >= MAX_FILES and all(x['name'] != name for x in case.get('files') or []):
+        raise HTTPException(400, '单案最多 %d 个文件' % MAX_FILES)
     with open(os.path.join(case_dir(cid), 'raw', name), 'wb') as f:
         f.write(data)
-    case['files'] = [x for x in case['files'] if x['name'] != name]
-    case['files'].append({'name': name, 'size': len(data), 'kind': kind_of(name)})
-    save_case(case)
-    return {'ok': True, 'files': case['files']}
+    kind = kind_of(name)
+
+    def fn(c):
+        c['files'] = [x for x in c.get('files') or [] if x['name'] != name]
+        c['files'].append({'name': name, 'size': len(data), 'kind': kind,
+                           'uploaded_by': username, 'uploaded_at': now_str()})
+        add_event(c, username, 'upload', file=name, size=len(data))
+    return mutate_case(cid, fn)
 
 
+@app.delete('/api/cases/{cid}/files')
+def delete_file(cid: str, request: Request, name: str):
+    username = require_user(request)
+    case = load_case(cid)
+    if case.get('deleted_at'):
+        raise HTTPException(400, '案件已删除')
+    if case.get('owner') != username and not is_admin(username):
+        raise HTTPException(403, '只有负责人或管理员可以删除附件')
+    if not any(x['name'] == name for x in case.get('files') or []):
+        raise HTTPException(404, '文件不存在')
+    raw = os.path.join(case_dir(cid), 'raw', name)
+    if os.path.exists(raw):
+        os.remove(raw)
+    for suffix in (name + '.txt', 'slice_' + name + '.txt', 'pcap_' + name + '.txt'):
+        p = os.path.join(case_dir(cid), 'txt', suffix)
+        if os.path.exists(p):
+            os.remove(p)
+
+    def fn(c):
+        c['files'] = [x for x in c.get('files') or [] if x['name'] != name]
+        add_event(c, username, 'delete_file', file=name)
+    return mutate_case(cid, fn)
+
+
+# ---------------- comments / events ----------------
+@app.get('/api/cases/{cid}/comments')
+def get_comments(cid: str, request: Request):
+    require_user(request)
+    return load_case(cid).get('comments') or []
+
+
+@app.post('/api/cases/{cid}/comments')
+async def add_comment(cid: str, request: Request):
+    username = require_user(request)
+    body = await request.json()
+    content = (body.get('content') or '').strip()
+    if not content:
+        raise HTTPException(400, '评论不能为空')
+    if len(content) > MAX_COMMENT_LEN:
+        raise HTTPException(400, '评论超过 %d 字' % MAX_COMMENT_LEN)
+    case = load_case(cid)
+    if case.get('deleted_at'):
+        raise HTTPException(400, '案件已删除')
+
+    def fn(c):
+        c.setdefault('comments', []).append({
+            'id': secrets.token_hex(6), 'author': username, 'content': content, 'at': now_str()})
+        add_event(c, username, 'comment', content=content[:80])
+    return mutate_case(cid, fn)
+
+
+@app.get('/api/cases/{cid}/events')
+def get_events(cid: str, request: Request):
+    require_user(request)
+    return list(reversed(load_case(cid).get('events') or []))
+
+
+# ---------------- preprocess / analysis ----------------
 @app.post('/api/cases/{cid}/preprocess')
 def preprocess(cid: str, request: Request):
     username = require_user(request)
     case = load_case(cid)
-    case['status'] = 'preprocessing'
-    save_case(case)
+    if case.get('deleted_at'):
+        raise HTTPException(400, '案件已删除')
+    if case.get('status') == 'analyzing':
+        raise HTTPException(409, '分析中不能重新预处理')
+
+    def mark(c):
+        c['status'] = 'preprocessing'
+        add_event(c, username, 'preprocess_start')
+    case = mutate_case(cid, mark)
     try:
         info = pipeline.preprocess(case, user_settings(username), case_dir(cid))
-        case['preprocess'] = info
-        case['status'] = 'preprocessed'
-        case['logs'].append(pipeline.log('预处理完成：窗口 %s，证据 %d 字符' % (info.get('window'), info.get('evidence_chars', 0))))
-        save_case(case)
-        return {'ok': True, 'preprocess': info}
+
+        def done(c):
+            c['preprocess'] = info
+            c['status'] = 'preprocessed'
+            c.setdefault('status_history', []).append(
+                {'from': 'preprocessing', 'to': 'preprocessed', 'by': username, 'at': now_str(), 'reason': '预处理完成'})
+            add_event(c, username, 'preprocess_done', window=info.get('window'),
+                      evidence_chars=info.get('evidence_chars'))
+        return {'ok': True, 'preprocess': mutate_case(cid, done).get('preprocess')}
     except Exception as e:
-        case['status'] = 'error'
-        case['error'] = str(e)
-        case['logs'].append(pipeline.log('预处理失败：%s' % e))
-        save_case(case)
+        def fail(c):
+            c['status'] = 'error'
+            c['error'] = str(e)
+            add_event(c, username, 'preprocess_error', error=str(e)[:200])
+        mutate_case(cid, fail)
         raise HTTPException(500, str(e))
 
 
-def _watchdog(cid, started):
+def _watchdog(cid, aid, started):
     while True:
         time.sleep(5)
         try:
             c = load_case(cid)
-        except Exception:
+        except HTTPException:
+            update_analysis(cid, aid, status='error', finished_at=now_str(), error='案件已删除')
             return
-        if c.get('status') != 'analyzing':
+        if c.get('active_analysis') != aid:
             return
         if time.time() - started > pipeline.ANALYZE_TIMEOUT_SEC:
-            c['status'] = 'error'
-            c['error'] = '分析超时（>%d 秒），已自动停止；可重试或换更快的模型' % pipeline.ANALYZE_TIMEOUT_SEC
-            c['logs'].append(pipeline.log(c['error']))
-            save_case(c)
+            msg = '分析超时（>%d 秒），已自动停止；可重试或换更快的模型' % pipeline.ANALYZE_TIMEOUT_SEC
+
+            def fn(c2):
+                c2['active_analysis'] = None
+                if c2.get('status') == 'analyzing':
+                    c2['status'] = 'error'
+                    c2['error'] = msg
+                add_event(c2, 'system', 'analyze_timeout', analysis_id=aid)
+            mutate_case(cid, fn)
+            update_analysis(cid, aid, status='error', finished_at=now_str(), error=msg)
             return
 
 
-def _analyze_worker(cid, settings):
+def _analyze_worker(cid, settings, aid, started):
     try:
         case = load_case(cid)
         if settings.get('mock'):
@@ -469,29 +905,47 @@ def _analyze_worker(cid, settings):
             result, usage = pipeline.mock_result(case, ev, case_dir(cid)), {'prompt_tokens': 0, 'completion_tokens': 0}
         else:
             result, usage, _ = pipeline.analyze(case, settings, case_dir(cid))
-        case = load_case(cid)
-        if case.get('status') != 'analyzing':
-            return  # cancelled / timed out
-        case['result'] = result
-        u = case.get('usage') or {}
-        case['usage'] = {
-            'prompt_tokens': u.get('prompt_tokens', 0) + usage.get('prompt_tokens', 0),
-            'completion_tokens': u.get('completion_tokens', 0) + usage.get('completion_tokens', 0),
-            'calls': u.get('calls', 0) + 1,
-        }
-        case['status'] = 'done'
-        case['logs'].append(pipeline.log('AI 分析完成：输入 %s tokens，输出 %s tokens' % (
-            usage.get('prompt_tokens'), usage.get('completion_tokens'))))
-        save_case(case)
+        c = load_case(cid)
+        if c.get('deleted_at'):
+            update_analysis(cid, aid, status='cancelled', finished_at=now_str(), error='案件已删除')
+            return
+        if c.get('active_analysis') != aid:
+            update_analysis(cid, aid, status='cancelled', finished_at=now_str(), error='已取消或超时')
+            return
+        duration = int((time.time() - started) * 1000)
+        update_analysis(cid, aid, status='done', result=result, usage=usage,
+                        finished_at=now_str(), duration_ms=duration)
+
+        def fn(c2):
+            c2['result'] = result
+            u = c2.get('usage') or {}
+            c2['usage'] = {
+                'prompt_tokens': u.get('prompt_tokens', 0) + usage.get('prompt_tokens', 0),
+                'completion_tokens': u.get('completion_tokens', 0) + usage.get('completion_tokens', 0),
+                'calls': u.get('calls', 0) + 1,
+            }
+            c2['active_analysis'] = None
+            if c2.get('status') == 'analyzing':
+                c2['status'] = 'done'
+                c2.setdefault('status_history', []).append(
+                    {'from': 'analyzing', 'to': 'done', 'by': 'system', 'at': now_str(), 'reason': '分析完成'})
+            c2.setdefault('analysis_ids', []).append(aid)
+            add_event(c2, 'system', 'analyze_done', analysis_id=aid,
+                      tokens=usage.get('prompt_tokens', 0) + usage.get('completion_tokens', 0))
+        mutate_case(cid, fn)
     except Exception as e:
+        update_analysis(cid, aid, status='error', finished_at=now_str(), error=str(e)[:500])
         try:
             c = load_case(cid)
-            if c.get('status') == 'analyzing':
-                c['status'] = 'error'
-                c['error'] = str(e)
-                c['logs'].append(pipeline.log('AI 分析失败：%s' % e))
-                save_case(c)
-        except Exception:
+            if c.get('active_analysis') == aid:
+                def fn(c2):
+                    c2['active_analysis'] = None
+                    if c2.get('status') == 'analyzing':
+                        c2['status'] = 'error'
+                        c2['error'] = str(e)
+                    add_event(c2, 'system', 'analyze_error', analysis_id=aid, error=str(e)[:200])
+                mutate_case(cid, fn)
+        except HTTPException:
             pass
 
 
@@ -499,6 +953,8 @@ def _analyze_worker(cid, settings):
 async def analyze(cid: str, request: Request):
     username = require_user(request)
     case = load_case(cid)
+    if case.get('deleted_at'):
+        raise HTTPException(400, '案件已删除')
     try:
         body = await request.json()
     except Exception:
@@ -511,28 +967,51 @@ async def analyze(cid: str, request: Request):
     settings = user_settings(username)
     if not settings.get('api_key') and settings.get('provider') != 'ollama' and not settings.get('mock'):
         raise HTTPException(400, '未配置模型 API Key，请先到「设置」填写')
-    if case['status'] == 'analyzing':
+    if case.get('active_analysis') or case['status'] == 'analyzing':
         raise HTTPException(409, '正在分析中')
-    case['status'] = 'analyzing'
-    case['error'] = None
-    case['logs'].append(pipeline.log('开始 AI 分析（%s，模型 %s/%s）' % (
-        '完整报告' if case.get('output_mode') == 'full' else '轻量', settings.get('provider'), settings.get('model'))))
-    save_case(case)
+    lifecycle = case['status'] in MANUAL_TARGETS
     started = time.time()
-    threading.Thread(target=_analyze_worker, args=(cid, dict(settings)), daemon=True).start()
-    threading.Thread(target=_watchdog, args=(cid, started), daemon=True).start()
-    return {'ok': True, 'status': 'analyzing'}
+    aid = datetime.now().strftime('%Y%m%d-%H%M%S') + '-' + secrets.token_hex(2)
+    save_analysis(cid, {
+        'id': aid, 'case_id': cid, 'mode': case.get('output_mode') or 'lite',
+        'provider': settings.get('provider'), 'model': settings.get('model'),
+        'status': 'running', 'created_by': username, 'started_at': now_str(),
+        'finished_at': None, 'duration_ms': None, 'usage': None, 'error': None,
+        'result': None, 'case_version': case.get('version'),
+    })
+
+    def fn(c):
+        c['output_mode'] = case.get('output_mode') or 'lite'
+        c['active_analysis'] = aid
+        if not lifecycle:
+            c['status'] = 'analyzing'
+            c['error'] = None
+        add_event(c, username, 'analyze_start', mode=c['output_mode'], analysis_id=aid)
+    mutate_case(cid, fn)
+    threading.Thread(target=_analyze_worker, args=(cid, dict(settings), aid, started), daemon=True).start()
+    threading.Thread(target=_watchdog, args=(cid, aid, started), daemon=True).start()
+    return {'ok': True, 'status': 'analyzing', 'analysis_id': aid, 'lifecycle': lifecycle}
+
+
+@app.get('/api/cases/{cid}/analyses')
+def get_analyses(cid: str, request: Request):
+    require_user(request)
+    return list_analyses(cid)
+
+
+@app.get('/api/cases/{cid}/analyses/{aid}')
+def get_analysis(cid: str, aid: str, request: Request):
+    require_user(request)
+    return load_analysis(cid, aid)
 
 
 @app.post('/api/cases/{cid}/cancel')
 def cancel(cid: str, request: Request):
-    require_user(request)
+    username = require_user(request)
     case = load_case(cid)
-    if case.get('status') != 'analyzing':
+    if not case.get('active_analysis') and case.get('status') != 'analyzing':
         raise HTTPException(400, '当前不在分析中')
-    case['status'] = 'cancelled'
-    case['logs'].append(pipeline.log('用户取消分析'))
-    save_case(case)
+    cancel_running(cid, username)
     return {'ok': True}
 
 
@@ -551,6 +1030,7 @@ def get_evidence(cid: str, request: Request):
     return PlainTextResponse(open(p, encoding='utf-8', errors='replace').read())
 
 
+# ---------------- reports ----------------
 def _render_report_md(case):
     r = case.get('result') or {}
     if r.get('report_md'):
@@ -559,8 +1039,9 @@ def _render_report_md(case):
     lines = ['# 测试问题分析报告：%s' % case.get('title', ''), '',
              '- 时间：%s（%s）' % (case.get('event_time', ''), case.get('time_type', 'pc')),
              '- 项目/模块：%s / %s' % (case.get('project', '-'), case.get('module', '-')),
-             '- 版本：%s' % case.get('version', '-'),
-             '- 分级：%s' % case.get('grade', 'P1'), '',
+             '- 版本：%s' % case.get('version_text', case.get('version', '-')),
+             '- 分级：%s' % case.get('grade', 'P1'),
+             '- 状态：%s' % STATUS_LABELS.get(case.get('status'), case.get('status')), '',
              '## 结论',
              '%s（层：%s，侧：%s，置信度：%s）' % (b.get('conclusion') or r.get('summary', ''),
                                               b.get('layer', '-'), b.get('side', '-'), b.get('confidence', '-')),
@@ -605,6 +1086,38 @@ def get_report_xlsx(cid: str, request: Request):
     return FileResponse(xlsx, filename='six-fields.xlsx')
 
 
+# ---------------- startup recovery ----------------
+@app.on_event('startup')
+def recover_stale_jobs():
+    for cid in os.listdir(CASES_DIR):
+        try:
+            c = load_case(cid)
+        except HTTPException:
+            continue
+        if c.get('status') == 'analyzing' and not c.get('deleted_at'):
+            def fn(c2):
+                c2['status'] = 'error'
+                c2['error'] = '服务重启，分析已中断，请重试'
+                c2['active_analysis'] = None
+                add_event(c2, 'system', 'analyze_interrupted')
+            try:
+                mutate_case(cid, fn)
+            except HTTPException:
+                pass
+        elif c.get('active_analysis'):
+            def clear_active(c2):
+                c2['active_analysis'] = None
+                add_event(c2, 'system', 'analyze_interrupted')
+            try:
+                mutate_case(cid, clear_active)
+            except HTTPException:
+                pass
+        try:
+            finish_running_analyses(cid, 'error', '服务重启，分析中断')
+        except Exception:
+            pass
+
+
 @app.get('/')
 def index():
     return FileResponse(os.path.join(STATIC, 'index.html'))
@@ -612,7 +1125,7 @@ def index():
 
 @app.get('/api/health')
 def health():
-    return {'ok': True, 'providers': len(ai.PROVIDERS)}
+    return {'ok': True, 'version': '0.2.0', 'providers': len(ai.PROVIDERS)}
 
 
 if __name__ == '__main__':
