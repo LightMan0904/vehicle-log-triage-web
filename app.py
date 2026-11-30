@@ -1007,6 +1007,13 @@ def effective_result(case):
     return result
 
 
+def result_for_source(case, source='effective'):
+    """source='ai' -> raw AI result; otherwise AI + manual overrides."""
+    if source == 'ai':
+        return json.loads(json.dumps(case.get('result') or {}))
+    return effective_result(case)
+
+
 def case_brief(c):
     u = c.get('usage') or {}
     r = effective_result(c)
@@ -1764,6 +1771,52 @@ def get_effective_result(cid: str, request: Request):
     return effective_result(case)
 
 
+def _result_pick(r):
+    b = r.get('boundary') or {}
+    return {
+        'conclusion': b.get('conclusion') or '',
+        'suspected_mechanism': r.get('suspected_mechanism') or '',
+        'handoff': r.get('handoff') or '',
+        'next_steps': '\n'.join(r.get('next_steps') or []),
+    }
+
+
+@app.get('/api/cases/{cid}/result/compare')
+def compare_result(cid: str, request: Request):
+    username = require_user(request)
+    case = load_case(cid)
+    require_view(case, username)
+    ai = json.loads(json.dumps(case.get('result') or {}))
+    eff = effective_result(case)
+    manual = case.get('manual_result') or {}
+    return {
+        'has_manual': bool(manual),
+        'manual_meta': ({'edited_by': manual.get('edited_by'), 'edited_at': manual.get('edited_at')}
+                        if manual else None),
+        'ai': _result_pick(ai),
+        'effective': _result_pick(eff),
+    }
+
+
+@app.post('/api/cases/{cid}/analyses/{aid}/adopt')
+def adopt_analysis_result(cid: str, aid: str, request: Request):
+    username = require_user(request)
+    case = load_case(cid)
+    require_edit(case, username)
+    rec = load_analysis(cid, aid)
+    if not (rec.get('result')):
+        raise HTTPException(400, '该次分析没有可用结果')
+
+    def fn(c):
+        c['result'] = rec['result']
+        c['manual_result'] = None
+        add_event(c, username, 'result_adopt', analysis_id=aid)
+
+    mutate_case(cid, fn)
+    audit(request, username, 'case_result_adopt', 'case', cid, {'analysis_id': aid})
+    return {'ok': True, 'result': load_case(cid).get('result')}
+
+
 @app.get('/api/cases/{cid}/similar')
 def similar_cases(cid: str, request: Request, limit: int = 5):
     username = require_user(request)
@@ -1902,10 +1955,10 @@ def get_evidence(cid: str, request: Request):
 
 
 # ---------------- reports ----------------
-def _render_report_md(case):
-    r = effective_result(case)
+def _render_report_md(case, source='effective'):
+    r = result_for_source(case, source)
     manual = r.get('_manual')
-    if r.get('report_md') and not manual:
+    if source != 'ai' and r.get('report_md') and not manual:
         return r['report_md']
     b = r.get('boundary') or {}
     source = ('人工改稿（%s @ %s）' % (manual.get('edited_by') or '-', manual.get('edited_at') or '-')
@@ -1937,20 +1990,20 @@ def _render_report_md(case):
 
 
 @app.get('/api/cases/{cid}/report')
-def get_report(cid: str, request: Request):
+def get_report(cid: str, request: Request, source: str = 'effective'):
     username = require_user(request)
     case = load_case(cid)
     require_view(case, username)
-    return PlainTextResponse(_render_report_md(case), media_type='text/markdown; charset=utf-8',
+    return PlainTextResponse(_render_report_md(case, source), media_type='text/markdown; charset=utf-8',
                              headers={'Content-Disposition': 'attachment; filename="report.md"'})
 
 
 @app.get('/api/cases/{cid}/report.xlsx')
-def get_report_xlsx(cid: str, request: Request):
+def get_report_xlsx(cid: str, request: Request, source: str = 'effective'):
     username = require_user(request)
     case = load_case(cid)
     require_view(case, username)
-    r = effective_result(case)
+    r = result_for_source(case, source)
     six = pipeline.make_six_fields(case, r)
     jp = os.path.join(case_dir(cid), 'txt', 'case.json')
     save_json(jp, {'sheet': '工作中印象深刻的问题', 'cases': [six]})
@@ -1968,8 +2021,8 @@ DEFECT_HEADERS = ['标题', '项目', '模块', '设备版本', '问题时间', 
                   '疑似机制（待开发确认）', '待确认项', '关联案件', '合并状态', '附件清单', '案件ID']
 
 
-def defect_row(case):
-    r = effective_result(case)
+def defect_row(case, source='effective'):
+    r = result_for_source(case, source)
     b = r.get('boundary') or {}
     layers = '；'.join('%s：%s' % (x.get('layer') or '', x.get('verdict') or '')
                       for x in r.get('layers') or [])
@@ -2002,16 +2055,16 @@ def _defect_csv_response(rows, filename):
 
 
 @app.get('/api/cases/{cid}/defect.csv')
-def export_defect(cid: str, request: Request):
+def export_defect(cid: str, request: Request, source: str = 'effective'):
     username = require_user(request)
     case = load_case(cid)
     require_view(case, username)
-    audit(request, username, 'case_export_defect', 'case', cid)
-    return _defect_csv_response([defect_row(case)], 'defect-%s.csv' % cid)
+    audit(request, username, 'case_export_defect', 'case', cid, {'source': source})
+    return _defect_csv_response([defect_row(case, source)], 'defect-%s.csv' % cid)
 
 
 @app.get('/api/batch/defect.csv')
-def export_defect_batch(request: Request, ids: str = ''):
+def export_defect_batch(request: Request, ids: str = '', source: str = 'effective'):
     username = require_user(request)
     id_list = [x.strip() for x in (ids or '').split(',') if x.strip()][:100]
     if not id_list:
@@ -2026,9 +2079,9 @@ def export_defect_batch(request: Request, ids: str = ''):
         if not can_view_case(case, username):
             skipped.append(cid)
             continue
-        rows.append(defect_row(case))
+        rows.append(defect_row(case, source))
     audit(request, username, 'case_defect_batch_export', 'batch', None,
-          {'requested': len(id_list), 'exported': len(rows), 'skipped': len(skipped)})
+          {'requested': len(id_list), 'exported': len(rows), 'skipped': len(skipped), 'source': source})
     return _defect_csv_response(rows, 'defects-batch.csv')
 
 
@@ -2170,7 +2223,7 @@ def health():
         counts = repo.counts()
     except Exception:
         counts = {}
-    return {'ok': True, 'version': '0.8.0', 'storage': 'sqlite',
+    return {'ok': True, 'version': '0.8.1', 'storage': 'sqlite',
             'providers': len(ai.PROVIDERS), 'counts': counts,
             'dingtalk': {'configured': dingtalk.public_config()['configured'],
                          'enabled': dingtalk.public_config()['enabled']},

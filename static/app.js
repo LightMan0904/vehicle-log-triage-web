@@ -671,7 +671,7 @@ async function renderCase(id) {
     `<div class="comment"><b>${esc(x.author)}</b> <span class="muted">${esc(x.at)}</span><p>${esc(x.content)}</p></div>`).join('') || '<span class="muted">暂无评论</span>';
   const events = (c.events || []).slice().reverse().slice(0, 30).map(x =>
     `<div class="event"><span class="muted">${esc(x.at)}</span> <b>${esc(x.actor)}</b> ${esc(EVENT_LABELS[x.type] || x.type)}${x.reason ? '：' + esc(x.reason) : ''}${x.file ? '：' + esc(x.file) : ''}${x.to ? ' → ' + esc(statusLabel(x.to)) : ''}</div>`).join('') || '<span class="muted">暂无动态</span>';
-  const anaRows = analyses.map(a => `<tr><td>${esc(a.started_at || '-')}</td><td>${esc(modeLabel(a.mode))}</td><td>${esc((a.provider || '') + '/' + (a.model || ''))}</td><td>${a.status === 'done' ? '<span class="tag ok">完成</span>' : a.status === 'running' ? '<span class="tag brand">进行中</span>' : '<span class="tag err">' + esc(a.error || a.status) + '</span>'}</td><td class="muted">${esc((a.summary || '').slice(0, 60))}</td><td><button class="mini" data-ana="${esc(a.id)}">查看</button></td></tr>`).join('');
+  const anaRows = analyses.map(a => `<tr><td>${esc(a.started_at || '-')}</td><td>${esc(modeLabel(a.mode))}</td><td>${esc((a.provider || '') + '/' + (a.model || ''))}</td><td>${a.status === 'done' ? '<span class="tag ok">完成</span>' : a.status === 'running' ? '<span class="tag brand">进行中</span>' : '<span class="tag err">' + esc(a.error || a.status) + '</span>'}</td><td class="muted">${esc((a.summary || '').slice(0, 60))}</td><td><button class="mini" data-ana="${esc(a.id)}">查看</button>${(a.status === 'done' && canEdit) ? ' <button class="mini" data-adopt="' + esc(a.id) + '">采用</button>' : ''}</td></tr>`).join('');
   const knDocs = (analyses[0] && analyses[0].knowledge_docs) || [];
   const knHtml = knDocs.length
     ? knDocs.map(d => '<span class="tag">' + esc(d.title) + '</span>').join(' ')
@@ -808,6 +808,14 @@ async function renderCase(id) {
     try { const rec = await api('/api/cases/' + encodeURIComponent(id) + '/analyses/' + encodeURIComponent(b.dataset.ana)); renderResult(rec.result || {}, '历史分析 · ' + (rec.started_at || '')); }
     catch (e) { toast(e.message); }
   });
+  app.querySelectorAll('[data-adopt]').forEach(b => b.onclick = async () => {
+    if (!confirm('采用这次分析结果作为当前结果？人工定稿会被清除。')) return;
+    try {
+      await api('/api/cases/' + encodeURIComponent(id) + '/analyses/' + encodeURIComponent(b.dataset.adopt) + '/adopt', { method: 'POST' });
+      toast('已采用该次分析结果');
+      renderCase(id);
+    } catch (e) { toast(e.message); }
+  });
 
   const caseTitle = async (cid) => {
     try { const x = await api('/api/cases/' + encodeURIComponent(cid)); return x.title || cid; }
@@ -863,7 +871,10 @@ async function renderCase(id) {
         + '<label class="field"><span>下一步（每行一条）</span><textarea id="m-next" style="min-height:60px">' + esc(nextText) + '</textarea></label>'
         + '<div class="row"><button class="primary" id="btn-m-save">保存人工定稿</button>'
         + (edited ? '<button id="btn-m-revert">回退 AI 原稿</button>' : '')
-        + '<span class="muted" id="m-msg"></span></div>';
+        + '<button id="btn-m-compare">对照 AI 原稿 / 人工定稿</button>'
+        + '<button class="mini" id="btn-ai-md">导出 AI 原稿 .md</button>'
+        + '<button class="mini" id="btn-ai-csv">导出 AI 原稿 .csv</button>'
+        + '<span class="muted" id="m-msg"></span></div><div id="m-compare" style="margin-top:10px"></div>';
       document.getElementById('btn-m-save').onclick = async () => {
         const msg = document.getElementById('m-msg');
         msg.textContent = '保存中…';
@@ -887,6 +898,28 @@ async function renderCase(id) {
         try { await api('/api/cases/' + encodeURIComponent(id) + '/result/manual', { method: 'DELETE' }); toast('已回退 AI 原稿'); renderCase(id); }
         catch (e) { toast(e.message); }
       };
+      document.getElementById('btn-m-compare').onclick = async () => {
+        const box = document.getElementById('m-compare');
+        if (box.dataset.open === '1') { box.innerHTML = ''; box.dataset.open = ''; return; }
+        try {
+          const d = await api('/api/cases/' + encodeURIComponent(id) + '/result/compare');
+          const fields = [['conclusion', '定界结论'], ['suspected_mechanism', '疑似机制'],
+                          ['handoff', '交接单'], ['next_steps', '下一步']];
+          box.innerHTML = '<table><thead><tr><th style="width:100px">字段</th><th>AI 原稿</th><th>当前定稿</th></tr></thead><tbody>'
+            + fields.map(([k, label]) => {
+              const a = d.ai[k] || '', m = d.effective[k] || '';
+              const changed = a.trim() !== m.trim();
+              return '<tr><td>' + label + (changed ? ' <span class="tag warn">已改</span>' : '') + '</td>'
+                + '<td class="muted" style="white-space:pre-wrap">' + esc(a) + '</td>'
+                + '<td style="white-space:pre-wrap">' + esc(m) + '</td></tr>';
+            }).join('') + '</tbody></table>';
+          box.dataset.open = '1';
+        } catch (e) { toast(e.message); }
+      };
+      document.getElementById('btn-ai-md').onclick = () =>
+        window.open('/api/cases/' + encodeURIComponent(id) + '/report?source=ai', '_blank');
+      document.getElementById('btn-ai-csv').onclick = () =>
+        window.open('/api/cases/' + encodeURIComponent(id) + '/defect.csv?source=ai', '_blank');
     }
   } else {
     document.getElementById('result').innerHTML = '<div class="muted">还没有分析结果，点右上角「AI 分析」。</div>';
