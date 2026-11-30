@@ -58,10 +58,20 @@ async function boot() {
     me = await api('/api/me');
     renderUserBox();
     await loadCatalog();
+    bindGlobalSearch();
     route();
     refreshNotifyBadge();
     setInterval(refreshNotifyBadge, 60000);
   } catch (e) { renderLogin(); }
+}
+
+function bindGlobalSearch() {
+  const gq = document.getElementById('global-q');
+  if (!gq) return;
+  gq.onkeydown = (e) => {
+    const q = gq.value.trim();
+    if (e.key === 'Enter' && q) location.hash = '#/search/' + encodeURIComponent(q);
+  };
 }
 
 async function refreshNotifyBadge() {
@@ -160,6 +170,7 @@ function route() {
   if (h === 'stats') return renderStats();
   if (h === 'projects') return renderProjects();
   if (h.startsWith('projects/')) return renderProjectDetail(decodeURIComponent(h.slice(9)));
+  if (h.startsWith('search/')) return renderSearch(decodeURIComponent(h.slice(7)));
   return renderCases();
 }
 
@@ -346,6 +357,31 @@ function listQuery() {
   p.set('sort', document.getElementById('f-sort') ? document.getElementById('f-sort').value : listState.sort);
   p.set('order', document.getElementById('f-order') ? document.getElementById('f-order').value : listState.order);
   return p;
+}
+
+/* ---------------- global search ---------------- */
+async function renderSearch(q) {
+  app.innerHTML = '<div class="card"><div class="spinner"></div>搜索中…</div>';
+  let d;
+  try { d = await api('/api/search?q=' + encodeURIComponent(q)); }
+  catch (e) { app.innerHTML = '<div class="notice err">搜索失败：' + esc(e.message) + '</div>'; return; }
+  const caseRows = d.cases.map(c => '<tr><td><a href="#/case/' + encodeURIComponent(c.id) + '">' + esc(c.title) + '</a></td>'
+    + '<td>' + statusTag(c.status) + '</td><td>' + esc(c.project || '-') + '</td><td>' + esc(c.module || '-') + '</td></tr>').join('')
+    || '<tr><td colspan="4" class="muted">无匹配案件</td></tr>';
+  const docRows = d.documents.map(x => '<tr><td>' + esc(x.title) + '</td><td>' + esc(x.project || '通用') + '</td>'
+    + '<td class="muted">' + esc(x.snippet || '') + '</td></tr>').join('')
+    || '<tr><td colspan="3" class="muted">无匹配文档</td></tr>';
+  const fileRows = d.files.map(f => '<tr><td><a href="#/case/' + encodeURIComponent(f.case_id) + '">' + esc(f.case_title) + '</a></td>'
+    + '<td>' + esc(f.name) + '</td><td class="muted">' + ((f.size || 0) / 1024).toFixed(1) + ' KB · ' + esc(f.uploaded_at || '') + '</td></tr>').join('')
+    || '<tr><td colspan="3" class="muted">无匹配附件</td></tr>';
+  app.innerHTML = `
+  <div class="card">
+    <div class="row"><h2 style="margin:0">搜索：${esc(d.q)}</h2><span class="grow"></span><a class="tag" href="#/">返回案件</a></div>
+    <div class="muted" style="margin-top:8px">案件 ${d.total.cases} · 知识库文档 ${d.total.documents} · 附件 ${d.total.files}（仅当前账号可见的内容）</div>
+  </div>
+  <div class="card"><h2>案件</h2><table><thead><tr><th>标题</th><th>状态</th><th>项目</th><th>模块</th></tr></thead><tbody>${caseRows}</tbody></table></div>
+  <div class="card"><h2>知识库文档</h2><table><thead><tr><th>标题</th><th>项目</th><th>命中片段</th></tr></thead><tbody>${docRows}</tbody></table></div>
+  <div class="card"><h2>附件</h2><table><thead><tr><th>案件</th><th>文件名</th><th>大小 / 上传时间</th></tr></thead><tbody>${fileRows}</tbody></table></div>`;
 }
 
 async function renderCases() {

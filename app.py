@@ -908,6 +908,48 @@ def project_overview(name: str, request: Request):
     }
 
 
+# ---------------- global search ----------------
+def _search_snippet(text, q, width=160):
+    text = text or ''
+    low = text.lower()
+    pos = low.find(q.lower())
+    if pos < 0:
+        pos = 0
+    start = max(0, pos - width // 3)
+    seg = text[start:start + width].replace('\r', ' ').replace('\n', ' ')
+    return ('…' if start > 0 else '') + seg + ('…' if start + width < len(text) else '')
+
+
+@app.get('/api/search')
+def global_search(request: Request, q: str = '', limit: int = 10):
+    username = require_user(request)
+    q = (q or '').strip()
+    if not q:
+        raise HTTPException(400, '请输入搜索关键词')
+    ql = q.lower()
+    lim = max(1, min(50, int(limit)))
+    cases, files = [], []
+    for c in query_cases(username):
+        hay = ' '.join(str(c.get(k) or '') for k in
+                       ('title', 'symptom', 'project', 'module', 'id', 'owner', 'assignee')).lower()
+        if ql in hay:
+            cases.append(case_brief(c))
+        for f in c.get('files') or []:
+            if ql in (f.get('name') or '').lower():
+                files.append({'case_id': c['id'], 'case_title': c.get('title') or '',
+                              'name': f.get('name'), 'size': f.get('size'),
+                              'kind': f.get('kind'), 'uploaded_at': f.get('uploaded_at')})
+    docs = []
+    for d in repo.list_docs():
+        hay = ((d.get('title') or '') + '\n' + (d.get('content') or '')).lower()
+        if ql in hay:
+            item = knowledge.brief(d)
+            item['snippet'] = _search_snippet(d.get('content') or '', q)
+            docs.append(item)
+    return {'q': q, 'cases': cases[:lim], 'documents': docs[:lim], 'files': files[:lim],
+            'total': {'cases': len(cases), 'documents': len(docs), 'files': len(files)}}
+
+
 # ---------------- admin: users / projects / audit ----------------
 def _require_admin(request):
     username = require_user(request)
@@ -2469,7 +2511,7 @@ def health():
         counts = repo.counts()
     except Exception:
         counts = {}
-    return {'ok': True, 'version': '0.9.3', 'storage': 'sqlite',
+    return {'ok': True, 'version': '0.9.4', 'storage': 'sqlite',
             'providers': len(ai.PROVIDERS), 'counts': counts,
             'dingtalk': {'configured': dingtalk.public_config()['configured'],
                          'enabled': dingtalk.public_config()['enabled']},
