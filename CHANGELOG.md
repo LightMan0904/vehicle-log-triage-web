@@ -1,5 +1,17 @@
 # 变更记录
 
+## v0.4.0 — 2026-11-30
+
+**钉钉扫码登录（可选，未配置不影响本地登录）。**
+
+- 新增 `dingtalk.py`：DingTalk OAuth2 扫码登录（授权 URL / 换 token / 拉用户信息），仅用 httpx，无新依赖
+- 管理员可在「管理」页配置企业自建应用：CorpId / AppKey / AppSecret / AgentId / 回调地址 / 启用开关；Secret 只回显“已保存”，不回传明文
+- 登录页在启用且配置完整时显示「钉钉扫码登录」；未启用/未配置时保持账号密码登录
+- 首次钉钉登录自动建本地账号（角色 tester，记录 dingtalk_unionid），同一 unionId 重复登录映射到同一账号
+- 钉钉登录、配置修改写入审计日志
+- 离线测试：设置 `TRIAGE_DINGTALK_MOCK=1` 时接受 `authCode=mock:<unionid>:<nick>`，无需真实企业应用即可测试全流程（仅测试用）
+- 测试：新增 `tests/test_dingtalk.py`（状态/配置/授权 URL/回调建号/重复登录/非法 state/审计/关闭）；回归 smoke 与真实日志用例全通过
+
 ## v0.3.1 — 2026-11-30
 
 **本地权限与审计（不依赖钉钉）。**

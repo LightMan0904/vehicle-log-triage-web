@@ -112,6 +112,19 @@ function renderLogin(register) {
   };
   document.getElementById('l-go').onclick = go;
   document.getElementById('l-pass').onkeydown = (e) => { if (e.key === 'Enter') go(); };
+  api('/api/auth/dingtalk/status').then(s => {
+    if (!s.enabled) return;
+    const card = app.querySelector('.login-card');
+    const row = document.createElement('div');
+    row.className = 'row';
+    row.style.marginTop = '12px';
+    row.innerHTML = '<button id="dd-login">钉钉扫码登录</button><span class="muted">使用企业钉钉账号登录（首次登录自动建号，角色 tester）</span>';
+    card.appendChild(row);
+    document.getElementById('dd-login').onclick = async () => {
+      try { const r = await api('/api/auth/dingtalk/authorize'); location.href = r.url; }
+      catch (e) { toast(e.message); }
+    };
+  }).catch(() => {});
 }
 
 /* ---------------- router ---------------- */
@@ -768,10 +781,11 @@ async function renderAdmin() {
     return;
   }
   app.innerHTML = '<div class="card"><div class="spinner"></div>加载中…</div>';
-  let users, projects, audit;
+  let users, projects, audit, dd;
   try {
-    [users, projects, audit] = await Promise.all([
+    [users, projects, audit, dd] = await Promise.all([
       api('/api/admin/users'), api('/api/admin/projects'), api('/api/admin/audit?limit=100'),
+      api('/api/admin/dingtalk'),
     ]);
   } catch (e) {
     app.innerHTML = '<div class="notice err">加载失败：' + esc(e.message) + '</div>';
@@ -801,6 +815,20 @@ async function renderAdmin() {
       <td class="muted">${esc((a.detail || '').slice(0, 90))}</td></tr>`).join('');
 
   app.innerHTML = `
+  <div class="card">
+    <h2>钉钉登录（可选）</h2>
+    <div class="notice ${dd.enabled ? 'ok' : ''}">${dd.enabled ? '已启用' : '未启用'}；${dd.configured ? '应用参数已配置' : '应用参数未配置'}。未配置时不影响本地账号登录。</div>
+    <div class="grid2">
+      <label class="field"><span>CorpId</span><input id="dd-corp" value="${esc(dd.corp_id || '')}"></label>
+      <label class="field"><span>AppKey</span><input id="dd-key" value="${esc(dd.app_key || '')}"></label>
+      <label class="field"><span>AppSecret（留空表示不修改）</span><input id="dd-secret" type="password" placeholder="${dd.has_secret ? '已保存' : '粘贴 AppSecret'}"></label>
+      <label class="field"><span>AgentId</span><input id="dd-agent" value="${esc(dd.agent_id || '')}"></label>
+      <label class="field"><span>回调地址（留空自动使用当前域名）</span><input id="dd-redirect" value="${esc(dd.redirect_uri || '')}"></label>
+      <label class="field"><span>启用</span><label><input type="checkbox" id="dd-enabled" ${dd.enabled ? 'checked' : ''}> 启用钉钉扫码登录</label></label>
+    </div>
+    <div class="row"><button class="primary" id="btn-dd-save">保存钉钉配置</button><span class="muted" id="dd-msg"></span></div>
+    <div class="muted" style="margin-top:8px">说明：在钉钉开放平台创建「企业内部应用」，把回调地址登记到应用里（默认 <code>/api/auth/dingtalk/callback</code>）；首次钉钉登录会自动建号（tester）。</div>
+  </div>
   <div class="card">
     <h2>用户与角色</h2>
     <div class="muted" style="margin-bottom:8px">角色：管理员（全部权限）· 测试（自己案件可编辑）· 开发（可见项目案件，只读+评论）· 只读（仅查看）。管理员不能修改自己。</div>
@@ -854,6 +882,24 @@ async function renderAdmin() {
       toast('已移除'); renderAdmin();
     } catch (e) { toast(e.message); }
   });
+  document.getElementById('btn-dd-save').onclick = async () => {
+    const body = {
+      corp_id: document.getElementById('dd-corp').value.trim(),
+      app_key: document.getElementById('dd-key').value.trim(),
+      agent_id: document.getElementById('dd-agent').value.trim(),
+      redirect_uri: document.getElementById('dd-redirect').value.trim(),
+      enabled: document.getElementById('dd-enabled').checked,
+    };
+    const secret = document.getElementById('dd-secret').value.trim();
+    if (secret) body.app_secret = secret;
+    try {
+      await api('/api/admin/dingtalk', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+      });
+      toast('钉钉配置已保存');
+      renderAdmin();
+    } catch (e) { toast('保存失败：' + e.message); }
+  };
   document.getElementById('btn-audit').onclick = async () => {
     const actor = document.getElementById('a-actor').value.trim();
     const action = document.getElementById('a-action').value.trim();

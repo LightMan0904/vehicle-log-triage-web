@@ -109,6 +109,20 @@ def _load(text):
         return {}
 
 
+# ---------------- meta key/value ----------------
+def get_meta(key, default=None):
+    with _conn() as con:
+        row = con.execute('SELECT value FROM meta WHERE key=?', (key,)).fetchone()
+        return _load(row['value']) if row else default
+
+
+def set_meta(key, value):
+    with _lock, _conn() as con:
+        con.execute('INSERT INTO meta(key, value) VALUES(?, ?) '
+                    'ON CONFLICT(key) DO UPDATE SET value=excluded.value',
+                    (key, _dump(value)))
+
+
 # ---------------- users ----------------
 def load_users():
     with _conn() as con:

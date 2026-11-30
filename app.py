@@ -18,10 +18,11 @@ from collections import defaultdict
 from datetime import datetime
 
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 
 import ai
+import dingtalk
 import pipeline
 import repo
 
@@ -75,6 +76,8 @@ EVENT_CAP = 300
 
 SESSION_DAYS = 7
 _case_locks = defaultdict(threading.Lock)
+_oauth_states = {}  # dingtalk oauth state -> created timestamp
+OAUTH_STATE_TTL = 600
 
 app = FastAPI(title='车载日志问题定位控制台')
 app.mount('/static', StaticFiles(directory=STATIC), name='static')
@@ -128,6 +131,8 @@ def public_user(username, user):
         'role_label': ROLE_LABELS[role],
         'is_admin': role == 'admin',
         'disabled': bool(user.get('disabled')),
+        'auth_source': user.get('auth_source') or 'local',
+        'dingtalk_nick': user.get('dingtalk_nick') or '',
         'provider': s['provider'],
         'model': s['model'],
         'base_url': s['base_url'],
@@ -402,6 +407,76 @@ async def logout(req: Request):
     return resp
 
 
+# ---------------- dingtalk login (optional) ----------------
+def _find_or_create_dingtalk_user(info):
+    unionid = info['unionid']
+    nick = (info.get('nick') or '').strip()
+    users = load_users()
+    for name, u in users.items():
+        if u.get('dingtalk_unionid') == unionid:
+            return name
+    base = re.sub(r'[^a-zA-Z0-9_\u4e00-\u9fa5]', '', nick)[:12] or 'dd'
+    name = base
+    i = 2
+    while name in users:
+        name = '%s%d' % (base, i)
+        i += 1
+    first = len(users) == 0
+    salt = secrets.token_hex(8)
+    users[name] = {
+        'salt': salt,
+        'password': hash_pw(secrets.token_urlsafe(24), salt),
+        'role': 'admin' if first else 'tester',
+        'is_admin': first,
+        'disabled': False,
+        'auth_source': 'dingtalk',
+        'dingtalk_unionid': unionid,
+        'dingtalk_nick': nick,
+        'created_at': now_str(),
+        'settings': dict(DEFAULT_SETTINGS),
+    }
+    save_users(users)
+    return name
+
+
+@app.get('/api/auth/dingtalk/status')
+def dingtalk_status():
+    pub = dingtalk.public_config()
+    return {'configured': pub['configured'], 'enabled': pub['enabled']}
+
+
+@app.get('/api/auth/dingtalk/authorize')
+def dingtalk_authorize(request: Request):
+    cfg = dingtalk.get_config()
+    pub = dingtalk.public_config(cfg)
+    if not pub['enabled']:
+        raise HTTPException(400, '钉钉登录未启用或未配置，请用账号密码登录')
+    now = time.time()
+    for k in [k for k, v in _oauth_states.items() if now - v > OAUTH_STATE_TTL]:
+        _oauth_states.pop(k, None)
+    state = secrets.token_urlsafe(16)
+    _oauth_states[state] = now
+    redirect_uri = cfg.get('redirect_uri') or (str(request.base_url).rstrip('/') + '/api/auth/dingtalk/callback')
+    return {'url': dingtalk.authorize_url(cfg, state, redirect_uri), 'state': state}
+
+
+@app.get('/api/auth/dingtalk/callback')
+def dingtalk_callback(request: Request, code: str = '', authCode: str = '', state: str = ''):
+    t = _oauth_states.pop(state, None)
+    if not t or time.time() - t > OAUTH_STATE_TTL:
+        raise HTTPException(400, '钉钉登录状态已失效，请重新发起登录')
+    code = code or authCode
+    try:
+        info = dingtalk.exchange_code(dingtalk.get_config(), code)
+    except Exception as e:
+        return JSONResponse({'ok': False, 'error': str(e)}, status_code=502)
+    username = _find_or_create_dingtalk_user(info)
+    audit(request, username, 'login_dingtalk', 'user', username,
+          {'nick': (info.get('nick') or '')[:20]})
+    resp = RedirectResponse('/#/', status_code=302)
+    return set_session(resp, username)
+
+
 # ---------------- profile & provider ----------------
 @app.get('/api/me')
 def me(request: Request):
@@ -565,6 +640,32 @@ def admin_remove_member(name: str, member: str, request: Request):
 def admin_audit(request: Request, limit: int = 100, actor: str = '', action: str = ''):
     _require_admin(request)
     return repo.list_audit(limit=limit, actor=actor or None, action=action or None)
+
+
+@app.get('/api/admin/dingtalk')
+def admin_get_dingtalk(request: Request):
+    _require_admin(request)
+    return dingtalk.public_config()
+
+
+@app.post('/api/admin/dingtalk')
+async def admin_set_dingtalk(request: Request):
+    actor = _require_admin(request)
+    body = await request.json()
+    cfg = dingtalk.get_config()
+    for k in ('corp_id', 'app_key', 'agent_id', 'redirect_uri'):
+        if k in body and body[k] is not None:
+            cfg[k] = str(body[k]).strip()
+    if body.get('app_secret'):
+        cfg['app_secret'] = str(body['app_secret']).strip()
+    if body.get('clear_secret'):
+        cfg['app_secret'] = ''
+    if 'enabled' in body:
+        cfg['enabled'] = bool(body['enabled'])
+    dingtalk.save_config(cfg)
+    audit(request, actor, 'admin_dingtalk_config', 'config', 'dingtalk',
+          {'enabled': cfg['enabled'], 'app_key': cfg['app_key'][:8]})
+    return {'ok': True, **dingtalk.public_config(cfg)}
 
 
 # ---------------- case query helpers ----------------
@@ -1337,8 +1438,10 @@ def health():
         counts = repo.counts()
     except Exception:
         counts = {}
-    return {'ok': True, 'version': '0.3.1', 'storage': 'sqlite',
-            'providers': len(ai.PROVIDERS), 'counts': counts}
+    return {'ok': True, 'version': '0.4.0', 'storage': 'sqlite',
+            'providers': len(ai.PROVIDERS), 'counts': counts,
+            'dingtalk': {'configured': dingtalk.public_config()['configured'],
+                         'enabled': dingtalk.public_config()['enabled']}}
 
 
 if __name__ == '__main__':
