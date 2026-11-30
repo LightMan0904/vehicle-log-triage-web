@@ -666,7 +666,7 @@ async function renderCase(id) {
       ? '<select id="f-newstatus">' + manualTargets.map(t => `<option value="${t}">${esc(statusLabel(t))}</option>`).join('') + '</select><button id="btn-status">变更状态</button>'
       : '<span class="muted">当前状态无可手动变更项</span>';
   const files = (c.files || []).map(f =>
-    `<div class="filerow"><span>${esc(f.name)}</span><span class="muted">${(f.size / 1024).toFixed(1)} KB · ${esc(f.uploaded_by || '')} ${esc(f.uploaded_at || '')}</span><span class="grow"></span><button class="mini" data-dl-file="${esc(f.name)}">下载</button>${canEdit ? ' <button class="mini danger" data-del-file="' + esc(f.name) + '">删除</button>' : ''}</div>`).join('') || '<span class="muted">暂无附件</span>';
+    `<div class="filerow"><span>${esc(f.name)}</span><span class="muted">${(f.size / 1024).toFixed(1)} KB · ${esc(f.uploaded_by || '')} ${esc(f.uploaded_at || '')}</span><span class="grow"></span><button class="mini" data-preview="${esc(f.name)}">预览</button> <button class="mini" data-dl-file="${esc(f.name)}">下载</button>${canEdit ? ' <button class="mini danger" data-del-file="' + esc(f.name) + '">删除</button>' : ''}</div>`).join('') || '<span class="muted">暂无附件</span>';
   const comments = (c.comments || []).slice().reverse().map(x =>
     `<div class="comment"><b>${esc(x.author)}</b> <span class="muted">${esc(x.at)}</span><p>${esc(x.content)}</p></div>`).join('') || '<span class="muted">暂无评论</span>';
   const events = (c.events || []).slice().reverse().slice(0, 30).map(x =>
@@ -736,7 +736,7 @@ async function renderCase(id) {
     ${canEdit && !c.merged_into ? '<div class="row" style="margin-top:8px"><input id="merge-target" placeholder="输入要合并到本案的案件 ID" style="width:320px"><button id="btn-merge-add">合并到本案</button></div><div class="muted">合并后目标案件默认从列表隐藏，数据/附件保留，可随时取消合并。</div>' : ''}
   </div>
   <div class="card"><h2>历史分析</h2>${analyses.length ? '<table><thead><tr><th>时间</th><th>模式</th><th>模型</th><th>状态</th><th>结论</th><th></th></tr></thead><tbody>' + anaRows + '</tbody></table>' : '<span class="muted">暂无分析记录</span>'}</div>
-  <div class="card"><h2>附件</h2>${files}</div>
+  <div class="card"><h2>附件</h2>${files}<pre class="evidence" id="preview-box" style="display:none"></pre></div>
   <div class="card"><h2>评论</h2><div id="comments">${comments}</div>
     <div class="row" style="margin-top:10px"><input id="f-comment" placeholder="写评论…" style="flex:1"><button class="primary" id="btn-comment">发表</button></div>
   </div>
@@ -798,6 +798,23 @@ async function renderCase(id) {
   };
   app.querySelectorAll('[data-dl-file]').forEach(b => b.onclick = () => {
     window.open('/api/cases/' + encodeURIComponent(id) + '/files/download?name=' + encodeURIComponent(b.dataset.dlFile), '_blank');
+  });
+  app.querySelectorAll('[data-preview]').forEach(b => b.onclick = async () => {
+    const box = document.getElementById('preview-box');
+    if (!box) return;
+    if (box.dataset.name === b.dataset.preview && box.style.display !== 'none') {
+      box.style.display = 'none'; box.dataset.name = ''; return;
+    }
+    box.style.display = 'block';
+    box.textContent = '加载中…';
+    try {
+      const d = await api('/api/cases/' + encodeURIComponent(id) + '/files/preview?name='
+        + encodeURIComponent(b.dataset.preview) + '&lines=500');
+      const srcLabel = { raw: '原始文件', converted: 'RTF 转换文本', slice: '时间窗切片', pcap_summary: 'pcap 统计' }[d.source] || d.source;
+      box.textContent = '【' + d.name + '】' + srcLabel + ' · 显示 ' + d.shown + ' 行'
+        + (d.truncated ? '（已截断，可下载查看全部）' : '') + '\n' + (d.lines || []).join('\n');
+      box.dataset.name = b.dataset.preview;
+    } catch (e) { box.textContent = '预览失败：' + e.message; box.dataset.name = ''; }
   });
   app.querySelectorAll('[data-del-file]').forEach(b => b.onclick = async () => {
     if (!confirm('删除附件 ' + b.dataset.delFile + '？')) return;

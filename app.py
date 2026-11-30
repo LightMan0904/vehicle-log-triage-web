@@ -1459,6 +1459,70 @@ def download_file(cid: str, request: Request, name: str):
     return FileResponse(p, filename=name, media_type='application/octet-stream')
 
 
+PREVIEW_MAX_LINES = 2000
+PREVIEW_MAX_BYTES = 512 * 1024
+
+
+def _decode_preview_line(raw):
+    for enc in ('utf-8', 'gbk'):
+        try:
+            return raw.decode(enc).rstrip('\r\n')
+        except UnicodeDecodeError:
+            continue
+    return raw.decode('utf-8', 'replace').rstrip('\r\n')
+
+
+def _preview_lines(path, max_lines):
+    out, truncated, total_bytes = [], False, 0
+    with open(path, 'rb') as f:
+        for _ in range(max_lines):
+            raw = f.readline()
+            if not raw:
+                break
+            total_bytes += len(raw)
+            out.append(_decode_preview_line(raw))
+            if total_bytes > PREVIEW_MAX_BYTES:
+                truncated = True
+                break
+        else:
+            if f.read(1):
+                truncated = True
+    return out, truncated
+
+
+@app.get('/api/cases/{cid}/files/preview')
+def preview_file(cid: str, request: Request, name: str, lines: int = 500):
+    username = require_user(request)
+    case = load_case(cid)
+    require_view(case, username)
+    meta = next((x for x in case.get('files') or [] if x['name'] == name), None)
+    if not meta:
+        raise HTTPException(404, '文件不存在')
+    kind = meta.get('kind')
+    cdir = case_dir(cid)
+    if kind == 'rtf':
+        candidates = [('converted', os.path.join(cdir, 'txt', name + '.txt')),
+                      ('raw', os.path.join(cdir, 'raw', name))]
+    elif kind == 'pcap':
+        candidates = [('pcap_summary', os.path.join(cdir, 'txt', 'pcap_' + name + '.txt')),
+                      ('raw', os.path.join(cdir, 'raw', name))]
+    else:
+        candidates = [('raw', os.path.join(cdir, 'raw', name)),
+                      ('slice', os.path.join(cdir, 'txt', 'slice_' + name + '.txt'))]
+    chosen = next(((source, p) for source, p in candidates if os.path.exists(p)), None)
+    if not chosen:
+        raise HTTPException(404, '文件已被删除，或尚未生成可预览内容')
+    source, path = chosen
+    max_lines = max(1, min(PREVIEW_MAX_LINES, int(lines or 500)))
+    try:
+        preview, truncated = _preview_lines(path, max_lines)
+    except OSError as e:
+        raise HTTPException(500, '读取文件失败：%s' % e)
+    return {'name': name, 'kind': kind, 'source': source,
+            'shown': len(preview), 'truncated': truncated,
+            'bytes': os.path.getsize(path), 'lines': preview}
+
+
 # ---------------- comments / events ----------------
 @app.get('/api/cases/{cid}/comments')
 def get_comments(cid: str, request: Request):
@@ -2223,7 +2287,7 @@ def health():
         counts = repo.counts()
     except Exception:
         counts = {}
-    return {'ok': True, 'version': '0.8.1', 'storage': 'sqlite',
+    return {'ok': True, 'version': '0.9.0', 'storage': 'sqlite',
             'providers': len(ai.PROVIDERS), 'counts': counts,
             'dingtalk': {'configured': dingtalk.public_config()['configured'],
                          'enabled': dingtalk.public_config()['enabled']},
