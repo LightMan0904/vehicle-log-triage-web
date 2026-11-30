@@ -153,6 +153,7 @@ function route() {
   if (h === 'admin') return renderAdmin();
   if (h === 'notifications') return renderNotifications();
   if (h === 'knowledge') return renderKnowledge();
+  if (h === 'stats') return renderStats();
   return renderCases();
 }
 
@@ -944,6 +945,59 @@ async function renderSettings() {
       });
       out.textContent = r.ok ? ('连接正常：' + (r.reply || '')) : ('失败：' + (r.error || ''));
     } catch (e) { out.textContent = '失败：' + e.message; }
+  };
+}
+
+/* ---------------- stats dashboard ---------------- */
+let statsDays = 30;
+
+async function renderStats() {
+  app.innerHTML = '<div class="card"><div class="spinner"></div>加载中…</div>';
+  let d;
+  try { d = await api('/api/stats?days=' + statsDays); }
+  catch (e) { app.innerHTML = '<div class="notice err">加载失败：' + esc(e.message) + '</div>'; return; }
+  const maxDaily = Math.max(1, ...d.daily.map(x => Math.max(x.cases, x.analyses)));
+  const bars = d.daily.map(x =>
+    '<div class="statbar" title="' + x.date + ' 案件 ' + x.cases + ' / 分析 ' + x.analyses + '">'
+    + '<i style="height:' + (4 + Math.round(x.cases / maxDaily * 60)) + 'px"></i>'
+    + '<i class="alt" style="height:' + (4 + Math.round(x.analyses / maxDaily * 60)) + 'px"></i>'
+    + '<span>' + esc(x.date.slice(3)) + '</span></div>').join('');
+  const rows = (arr, labelKey) => (arr.length
+    ? arr.map(x => '<tr><td>' + esc(labelKey ? x[labelKey] : x.key) + '</td><td>' + x.count + '</td></tr>').join('')
+    : '<tr><td colspan="2" class="muted">暂无</td></tr>');
+  const spanLabel = d.days ? ('近 ' + d.days + ' 天') : '全部';
+  app.innerHTML = `
+  <div class="card">
+    <div class="row"><h2 style="margin:0">统计看板（${spanLabel}）</h2><span class="grow"></span>
+      <select id="s-days">
+        <option value="7">近 7 天</option><option value="30">近 30 天</option>
+        <option value="90">近 90 天</option><option value="0">全部</option>
+      </select></div>
+    <div class="kpi" style="margin-top:14px">
+      <div><span class="muted">案件数</span><b>${d.cases_total}</b></div>
+      <div><span class="muted">分析次数</span><b>${d.analyses_total}</b></div>
+      <div><span class="muted">AI 成功率</span><b>${d.ai_success_rate}%</b></div>
+      <div><span class="muted">平均定位时长</span><b>${d.avg_localize_min} 分</b></div>
+      <div><span class="muted">平均分析耗时</span><b>${d.avg_duration_sec} 秒</b></div>
+      <div><span class="muted">tokens（入/出）</span><b>${d.tokens_in}/${d.tokens_out}</b></div>
+      <div><span class="muted">知识库引用</span><b>${d.analyses_with_knowledge} 次</b></div>
+      <div><span class="muted">知识库文档</span><b>${d.knowledge_docs}</b></div>
+    </div>
+  </div>
+  <div class="card">
+    <h2>趋势（深色=新建案件，浅色=分析次数）</h2>
+    <div class="statbars">${bars}</div>
+  </div>
+  <div class="grid2">
+    <div class="card"><h2>状态分布</h2><table><tbody>${rows(d.cases_by_status, 'label')}</tbody></table></div>
+    <div class="card"><h2>分级分布</h2><table><tbody>${rows(d.cases_by_grade)}</tbody></table></div>
+    <div class="card"><h2>项目分布（Top10）</h2><table><tbody>${rows(d.cases_by_project)}</tbody></table></div>
+    <div class="card"><h2>模块分布（Top10）</h2><table><tbody>${rows(d.cases_by_module)}</tbody></table></div>
+  </div>`;
+  document.getElementById('s-days').value = String(statsDays);
+  document.getElementById('s-days').onchange = () => {
+    statsDays = +document.getElementById('s-days').value;
+    renderStats();
   };
 }
 

@@ -685,6 +685,109 @@ async def knowledge_search(request: Request):
                                       int(body.get('limit') or 5))}
 
 
+# ---------------- stats dashboard ----------------
+def _ts(s):
+    try:
+        return datetime.strptime(s or '', '%Y-%m-%d %H:%M:%S')
+    except Exception:
+        return None
+
+
+@app.get('/api/stats')
+def get_stats(request: Request, days: int = 30):
+    username = require_user(request)
+    days = max(0, min(3650, int(days)))
+    since = time.time() - days * 86400 if days else None
+    cases = query_cases(username)
+    selected = []
+    for c in cases:
+        dt = _ts(c.get('created_at'))
+        if since and (not dt or dt.timestamp() < since):
+            continue
+        selected.append(c)
+
+    analyses = []
+    for c in selected:
+        for a in repo.list_analyses(c['id']):
+            dt = _ts(a.get('started_at'))
+            if since and (not dt or dt.timestamp() < since):
+                continue
+            analyses.append((c, a))
+
+    def count_by(key):
+        m = {}
+        for c in selected:
+            v = c.get(key) or '未填写'
+            m[v] = m.get(v, 0) + 1
+        return sorted(m.items(), key=lambda kv: -kv[1])
+
+    done = [a for _, a in analyses if a.get('status') == 'done']
+    errors = [a for _, a in analyses if a.get('status') == 'error']
+    durations = [a.get('duration_ms') for a in done if a.get('duration_ms')]
+    tokens_in = sum((a.get('usage') or {}).get('prompt_tokens', 0) for a in done)
+    tokens_out = sum((a.get('usage') or {}).get('completion_tokens', 0) for a in done)
+    with_kb = sum(1 for a in done if a.get('knowledge_docs'))
+
+    first_done = {}
+    for c, a in analyses:
+        if a.get('status') != 'done':
+            continue
+        dt = _ts(a.get('finished_at') or a.get('started_at'))
+        if not dt:
+            continue
+        if c['id'] not in first_done or dt < first_done[c['id']]:
+            first_done[c['id']] = dt
+    locs = []
+    for c in selected:
+        if c['id'] in first_done:
+            cd = _ts(c.get('created_at'))
+            if cd:
+                mins = (first_done[c['id']] - cd).total_seconds() / 60
+                if mins >= 0:
+                    locs.append(mins)
+
+    span = days or 14
+    daily = []
+    for i in range(span - 1, -1, -1):
+        d = datetime.fromtimestamp(time.time() - i * 86400).strftime('%Y-%m-%d')
+        daily.append({'date': d[5:], 'cases': 0, 'analyses': 0})
+    idx = {x['date']: x for x in daily}
+    for c in selected:
+        dt = _ts(c.get('created_at'))
+        if dt:
+            k = dt.strftime('%m-%d')
+            if k in idx:
+                idx[k]['cases'] += 1
+    for _, a in analyses:
+        dt = _ts(a.get('started_at'))
+        if dt:
+            k = dt.strftime('%m-%d')
+            if k in idx:
+                idx[k]['analyses'] += 1
+
+    total = len(done) + len(errors)
+    return {
+        'days': days,
+        'cases_total': len(selected),
+        'analyses_total': len(analyses),
+        'analyses_done': len(done),
+        'analyses_error': len(errors),
+        'ai_success_rate': round(len(done) * 100.0 / total, 1) if total else 0,
+        'avg_duration_sec': round(sum(durations) / len(durations) / 1000, 1) if durations else 0,
+        'avg_localize_min': round(sum(locs) / len(locs), 1) if locs else 0,
+        'tokens_in': tokens_in,
+        'tokens_out': tokens_out,
+        'knowledge_docs': repo.counts().get('knowledge', 0),
+        'analyses_with_knowledge': with_kb,
+        'unread': repo.unread_count(username),
+        'cases_by_status': [{'key': k, 'label': STATUS_LABELS.get(k, k), 'count': v} for k, v in count_by('status')],
+        'cases_by_grade': [{'key': k, 'count': v} for k, v in count_by('grade')],
+        'cases_by_project': [{'key': k, 'count': v} for k, v in count_by('project')][:10],
+        'cases_by_module': [{'key': k, 'count': v} for k, v in count_by('module')][:10],
+        'daily': daily,
+    }
+
+
 # ---------------- admin: users / projects / audit ----------------
 def _require_admin(request):
     username = require_user(request)
@@ -1618,7 +1721,7 @@ def health():
         counts = repo.counts()
     except Exception:
         counts = {}
-    return {'ok': True, 'version': '0.5.0', 'storage': 'sqlite',
+    return {'ok': True, 'version': '0.5.1', 'storage': 'sqlite',
             'providers': len(ai.PROVIDERS), 'counts': counts,
             'dingtalk': {'configured': dingtalk.public_config()['configured'],
                          'enabled': dingtalk.public_config()['enabled']},

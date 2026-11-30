@@ -112,3 +112,8 @@ button.danger:hover { background: #fdecec; }
 .comment p { margin: 4px 0 0; white-space: pre-wrap; }
 .event { padding: 4px 0; font-size: 12px; border-bottom: 1px dotted #eef0f3; }
 .symptom { white-space: pre-wrap; background: #fafbfc; border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; }
+.statbars { display: flex; gap: 6px; align-items: flex-end; height: 100px; padding: 6px 2px 0; overflow-x: auto; }
+.statbar { display: flex; flex-direction: column; justify-content: flex-end; align-items: center; gap: 2px; flex: 1 0 18px; }
+.statbar i { display: block; width: 10px; background: var(--brand); border-radius: 3px 3px 0 0; }
+.statbar i.alt { background: #9db8e8; }
+.statbar span { font-size: 10px; color: var(--muted); white-space: nowrap; }
