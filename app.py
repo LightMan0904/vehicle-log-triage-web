@@ -5,7 +5,9 @@
 v0.2 adds: case edit/soft-delete/restore, status workflow, assignee, comments/events,
 attachment management, pagination/sorting, analysis history & retry, stale-job recovery.
 """
+import csv
 import hashlib
+import io
 import json
 import os
 import re
@@ -18,7 +20,7 @@ from collections import defaultdict
 from datetime import datetime
 
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, RedirectResponse
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 import ai
@@ -1360,6 +1362,19 @@ def delete_file(cid: str, request: Request, name: str):
     return result
 
 
+@app.get('/api/cases/{cid}/files/download')
+def download_file(cid: str, request: Request, name: str):
+    username = require_user(request)
+    case = load_case(cid)
+    require_view(case, username)
+    if not any(x['name'] == name for x in case.get('files') or []):
+        raise HTTPException(404, '文件不存在')
+    p = os.path.join(case_dir(cid), 'raw', name)
+    if not os.path.exists(p):
+        raise HTTPException(404, '文件已被删除')
+    return FileResponse(p, filename=name, media_type='application/octet-stream')
+
+
 # ---------------- comments / events ----------------
 @app.get('/api/cases/{cid}/comments')
 def get_comments(cid: str, request: Request):
@@ -1808,6 +1823,44 @@ def get_report_xlsx(cid: str, request: Request):
     return FileResponse(xlsx, filename='six-fields.xlsx')
 
 
+@app.get('/api/cases/{cid}/defect.csv')
+def export_defect(cid: str, request: Request):
+    username = require_user(request)
+    case = load_case(cid)
+    require_view(case, username)
+    r = case.get('result') or {}
+    b = r.get('boundary') or {}
+    layers = '；'.join('%s：%s' % (x.get('layer') or '', x.get('verdict') or '')
+                      for x in r.get('layers') or [])
+    pending = '；'.join(str(x.get('item') or '') for x in r.get('pending') or [])
+    if case.get('merged_into'):
+        merge = '已合并到 %s' % case['merged_into']
+    elif case.get('merged_from'):
+        merge = '含 %d 个合并案件' % len(case['merged_from'])
+    else:
+        merge = '无'
+    headers = ['标题', '项目', '模块', '设备版本', '问题时间', '时间口径', '分级', '状态',
+               '现象描述', '定界结论', '定界层', '归属方', '置信度', '分层定界',
+               '疑似机制（待开发确认）', '待确认项', '关联案件', '合并状态', '附件清单', '案件ID']
+    row = [case.get('title') or '', case.get('project') or '', case.get('module') or '',
+           case.get('version_text') or '', case.get('event_time') or '',
+           '设备时间' if case.get('time_type') == 'device' else 'PC时间',
+           case.get('grade') or '', STATUS_LABELS.get(case.get('status'), case.get('status') or ''),
+           case.get('symptom') or '', b.get('conclusion') or r.get('summary') or '',
+           b.get('layer') or '', b.get('side') or '', b.get('confidence') or '',
+           layers, r.get('suspected_mechanism') or '', pending,
+           ','.join(case.get('links') or []), merge,
+           '；'.join(x['name'] for x in case.get('files') or []), cid]
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow(headers)
+    writer.writerow(row)
+    data = '\ufeff' + buf.getvalue()
+    audit(request, username, 'case_export_defect', 'case', cid)
+    return Response(content=data.encode('utf-8'), media_type='text/csv; charset=utf-8',
+                    headers={'Content-Disposition': 'attachment; filename="defect-%s.csv"' % cid})
+
+
 # ---------------- startup recovery ----------------
 @app.on_event('startup')
 def recover_stale_jobs():
@@ -1862,7 +1915,7 @@ def health():
         counts = repo.counts()
     except Exception:
         counts = {}
-    return {'ok': True, 'version': '0.6.0', 'storage': 'sqlite',
+    return {'ok': True, 'version': '0.6.1', 'storage': 'sqlite',
             'providers': len(ai.PROVIDERS), 'counts': counts,
             'dingtalk': {'configured': dingtalk.public_config()['configured'],
                          'enabled': dingtalk.public_config()['enabled']},

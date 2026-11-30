@@ -613,7 +613,7 @@ async function renderCase(id) {
       ? '<select id="f-newstatus">' + manualTargets.map(t => `<option value="${t}">${esc(statusLabel(t))}</option>`).join('') + '</select><button id="btn-status">变更状态</button>'
       : '<span class="muted">当前状态无可手动变更项</span>';
   const files = (c.files || []).map(f =>
-    `<div class="filerow"><span>${esc(f.name)}</span><span class="muted">${(f.size / 1024).toFixed(1)} KB · ${esc(f.uploaded_by || '')} ${esc(f.uploaded_at || '')}</span><span class="grow"></span>${canEdit ? '<button class="mini danger" data-del-file="' + esc(f.name) + '">删除</button>' : ''}</div>`).join('') || '<span class="muted">暂无附件</span>';
+    `<div class="filerow"><span>${esc(f.name)}</span><span class="muted">${(f.size / 1024).toFixed(1)} KB · ${esc(f.uploaded_by || '')} ${esc(f.uploaded_at || '')}</span><span class="grow"></span><button class="mini" data-dl-file="${esc(f.name)}">下载</button>${canEdit ? ' <button class="mini danger" data-del-file="' + esc(f.name) + '">删除</button>' : ''}</div>`).join('') || '<span class="muted">暂无附件</span>';
   const comments = (c.comments || []).slice().reverse().map(x =>
     `<div class="comment"><b>${esc(x.author)}</b> <span class="muted">${esc(x.at)}</span><p>${esc(x.content)}</p></div>`).join('') || '<span class="muted">暂无评论</span>';
   const events = (c.events || []).slice().reverse().slice(0, 30).map(x =>
@@ -635,6 +635,7 @@ async function renderCase(id) {
       ${!canEdit ? '' : analyzing ? '<button id="btn-cancel">取消分析</button>' : '<button class="primary" id="btn-ai-lite">AI 分析（轻量）</button><button id="btn-ai-full">AI 分析（完整报告）</button>'}
       <button id="btn-md">导出报告 .md</button>
       <button id="btn-xlsx">导出六字段 .xlsx</button>
+      <button id="btn-defect">导出缺陷单 .csv</button>
       ${!canEdit ? '' : (c.deleted_at ? '<button id="btn-restore">恢复</button>' : '<button class="danger" id="btn-delete">删除</button>')}
     </div>
     ${mergedBanner}
@@ -715,6 +716,7 @@ async function renderCase(id) {
   if (aiFull) aiFull.onclick = () => runAnalyze(id, 'full');
   document.getElementById('btn-md').onclick = () => window.open('/api/cases/' + encodeURIComponent(id) + '/report', '_blank');
   document.getElementById('btn-xlsx').onclick = () => window.open('/api/cases/' + encodeURIComponent(id) + '/report.xlsx', '_blank');
+  document.getElementById('btn-defect').onclick = () => window.open('/api/cases/' + encodeURIComponent(id) + '/defect.csv', '_blank');
   const del = document.getElementById('btn-delete');
   if (del) del.onclick = async () => {
     if (!confirm('删除后进入回收站，确定？')) return;
@@ -740,6 +742,9 @@ async function renderCase(id) {
     try { await api('/api/cases/' + encodeURIComponent(id) + '/comments', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ content }) }); renderCase(id); }
     catch (e) { toast(e.message); }
   };
+  app.querySelectorAll('[data-dl-file]').forEach(b => b.onclick = () => {
+    window.open('/api/cases/' + encodeURIComponent(id) + '/files/download?name=' + encodeURIComponent(b.dataset.dlFile), '_blank');
+  });
   app.querySelectorAll('[data-del-file]').forEach(b => b.onclick = async () => {
     if (!confirm('删除附件 ' + b.dataset.delFile + '？')) return;
     try { await api('/api/cases/' + encodeURIComponent(id) + '/files?name=' + encodeURIComponent(b.dataset.delFile), { method: 'DELETE' }); renderCase(id); }
