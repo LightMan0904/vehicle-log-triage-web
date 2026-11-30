@@ -1,8 +1,13 @@
 # 本地数据（含 API Key、案件日志），不要提交
 data/
+cases/
+tests/_data/
 __pycache__/
 *.pyc
 *.pyo
+*.db
+*.db-wal
+*.db-shm
 .venv/
 venv/
 .env

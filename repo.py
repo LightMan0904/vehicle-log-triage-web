@@ -1,0 +1,277 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""Lightweight SQLite repository (stdlib only) for the triage console.
+
+Design: one JSON document per row (`data` column) + a few indexed columns for
+future SQL-side filtering. Raw logs stay on the filesystem; the DB only stores
+metadata (cases/users/analyses/sessions). No external services required.
+
+Env:
+    TRIAGE_DATA_DIR   data directory (default: <app>/data)
+    TRIAGE_DB         override DB file path
+"""
+import json
+import os
+import sqlite3
+import threading
+import time
+
+APP_DIR = os.path.dirname(os.path.abspath(__file__))
+DATA_DIR = os.environ.get('TRIAGE_DATA_DIR') or os.path.join(APP_DIR, 'data')
+DB_PATH = os.environ.get('TRIAGE_DB') or os.path.join(DATA_DIR, 'triage.db')
+CASES_DIR = os.path.join(DATA_DIR, 'cases')
+USERS_PATH = os.path.join(DATA_DIR, 'users.json')
+
+_lock = threading.Lock()
+
+
+def _now():
+    return time.strftime('%Y-%m-%d %H:%M:%S')
+
+
+def _conn():
+    os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
+    con = sqlite3.connect(DB_PATH, timeout=30)
+    con.execute('PRAGMA journal_mode=WAL')
+    con.execute('PRAGMA busy_timeout=30000')
+    con.row_factory = sqlite3.Row
+    return con
+
+
+def init():
+    with _conn() as con:
+        con.executescript('''
+        CREATE TABLE IF NOT EXISTS users (
+            username TEXT PRIMARY KEY,
+            data     TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS cases (
+            id          TEXT PRIMARY KEY,
+            data        TEXT NOT NULL,
+            project     TEXT,
+            module      TEXT,
+            status      TEXT,
+            grade       TEXT,
+            owner       TEXT,
+            assignee    TEXT,
+            deleted_at  TEXT,
+            created_at  TEXT,
+            updated_at  TEXT,
+            version     INTEGER
+        );
+        CREATE INDEX IF NOT EXISTS idx_cases_status   ON cases(status);
+        CREATE INDEX IF NOT EXISTS idx_cases_project  ON cases(project, module);
+        CREATE INDEX IF NOT EXISTS idx_cases_updated  ON cases(updated_at);
+        CREATE TABLE IF NOT EXISTS analyses (
+            id         TEXT PRIMARY KEY,
+            case_id    TEXT NOT NULL,
+            data       TEXT NOT NULL,
+            started_at TEXT
+        );
+        CREATE INDEX IF NOT EXISTS idx_analyses_case ON analyses(case_id, started_at);
+        CREATE TABLE IF NOT EXISTS sessions (
+            token      TEXT PRIMARY KEY,
+            username   TEXT NOT NULL,
+            expires_at REAL NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS meta (
+            key   TEXT PRIMARY KEY,
+            value TEXT
+        );
+        ''')
+
+
+def _dump(obj):
+    return json.dumps(obj, ensure_ascii=False)
+
+
+def _load(text):
+    try:
+        return json.loads(text)
+    except Exception:
+        return {}
+
+
+# ---------------- users ----------------
+def load_users():
+    with _conn() as con:
+        return {r['username']: _load(r['data']) for r in con.execute('SELECT username, data FROM users')}
+
+
+def save_users(users):
+    with _lock, _conn() as con:
+        existing = {r[0] for r in con.execute('SELECT username FROM users')}
+        for name, data in users.items():
+            con.execute('INSERT INTO users(username, data) VALUES(?, ?) '
+                        'ON CONFLICT(username) DO UPDATE SET data=excluded.data',
+                        (name, _dump(data)))
+        for name in existing - set(users):
+            con.execute('DELETE FROM users WHERE username=?', (name,))
+
+
+def get_user(username):
+    with _conn() as con:
+        row = con.execute('SELECT data FROM users WHERE username=?', (username,)).fetchone()
+        return _load(row['data']) if row else None
+
+
+# ---------------- cases ----------------
+def _case_row(case):
+    return (
+        case.get('id'), _dump(case), case.get('project'), case.get('module'),
+        case.get('status'), case.get('grade'), case.get('owner'), case.get('assignee'),
+        case.get('deleted_at'), case.get('created_at'), case.get('updated_at'),
+        int(case.get('version') or 1),
+    )
+
+
+def put_case(case):
+    with _lock, _conn() as con:
+        con.execute('''
+            INSERT INTO cases(id, data, project, module, status, grade, owner, assignee,
+                              deleted_at, created_at, updated_at, version)
+            VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET
+                data=excluded.data, project=excluded.project, module=excluded.module,
+                status=excluded.status, grade=excluded.grade, owner=excluded.owner,
+                assignee=excluded.assignee, deleted_at=excluded.deleted_at,
+                created_at=excluded.created_at, updated_at=excluded.updated_at,
+                version=excluded.version
+        ''', _case_row(case))
+
+
+def get_case(cid):
+    with _conn() as con:
+        row = con.execute('SELECT data FROM cases WHERE id=?', (cid,)).fetchone()
+        return _load(row['data']) if row else None
+
+
+def delete_case(cid):
+    with _lock, _conn() as con:
+        con.execute('DELETE FROM cases WHERE id=?', (cid,))
+        con.execute('DELETE FROM analyses WHERE case_id=?', (cid,))
+
+
+def all_cases():
+    with _conn() as con:
+        return [_load(r['data']) for r in con.execute('SELECT data FROM cases')]
+
+
+def case_ids():
+    with _conn() as con:
+        return [r[0] for r in con.execute('SELECT id FROM cases')]
+
+
+def counts():
+    with _conn() as con:
+        return {
+            'users': con.execute('SELECT COUNT(*) FROM users').fetchone()[0],
+            'cases': con.execute('SELECT COUNT(*) FROM cases').fetchone()[0],
+            'analyses': con.execute('SELECT COUNT(*) FROM analyses').fetchone()[0],
+            'sessions': con.execute('SELECT COUNT(*) FROM sessions').fetchone()[0],
+        }
+
+
+# ---------------- analyses ----------------
+def put_analysis(rec):
+    with _lock, _conn() as con:
+        con.execute('INSERT INTO analyses(id, case_id, data, started_at) VALUES(?, ?, ?, ?) '
+                    'ON CONFLICT(id) DO UPDATE SET data=excluded.data, started_at=excluded.started_at',
+                    (rec.get('id'), rec.get('case_id'), _dump(rec), rec.get('started_at')))
+
+
+def get_analysis(aid):
+    with _conn() as con:
+        row = con.execute('SELECT data FROM analyses WHERE id=?', (aid,)).fetchone()
+        return _load(row['data']) if row else None
+
+
+def list_analyses(case_id):
+    with _conn() as con:
+        return [_load(r['data']) for r in con.execute(
+            'SELECT data FROM analyses WHERE case_id=? ORDER BY started_at DESC', (case_id,))]
+
+
+# ---------------- sessions ----------------
+def put_session(token, username, expires_at):
+    with _lock, _conn() as con:
+        con.execute('INSERT OR REPLACE INTO sessions(token, username, expires_at) VALUES(?, ?, ?)',
+                    (token, username, expires_at))
+
+
+def get_session(token):
+    with _conn() as con:
+        row = con.execute('SELECT username, expires_at FROM sessions WHERE token=?', (token,)).fetchone()
+        if not row:
+            return None
+        if row['expires_at'] < time.time():
+            con.execute('DELETE FROM sessions WHERE token=?', (token,))
+            return None
+        return row['username']
+
+
+def delete_session(token):
+    with _lock, _conn() as con:
+        con.execute('DELETE FROM sessions WHERE token=?', (token,))
+
+
+def purge_sessions():
+    with _lock, _conn() as con:
+        con.execute('DELETE FROM sessions WHERE expires_at < ?', (time.time(),))
+
+
+# ---------------- migration from v0.2 JSON files ----------------
+def migrate_from_json(cases_dir=CASES_DIR, users_path=USERS_PATH):
+    """Import v0.2 JSON storage exactly once (idempotent, leaves JSON files untouched)."""
+    init()
+    with _conn() as con:
+        row = con.execute("SELECT value FROM meta WHERE key='migrated_json_v1'").fetchone()
+        if row:
+            return {'migrated': False, 'reason': 'already_migrated'}
+    stats = {'users': 0, 'cases': 0, 'analyses': 0}
+    if os.path.exists(users_path):
+        try:
+            users = json.load(open(users_path, encoding='utf-8'))
+            if users:
+                with _lock, _conn() as con:
+                    for name, data in users.items():
+                        con.execute('INSERT OR REPLACE INTO users(username, data) VALUES(?, ?)',
+                                    (name, _dump(data)))
+                stats['users'] = len(users)
+        except Exception:
+            pass
+    if os.path.isdir(cases_dir):
+        for cid in os.listdir(cases_dir):
+            cpath = os.path.join(cases_dir, cid, 'case.json')
+            if not os.path.exists(cpath):
+                continue
+            try:
+                case = json.load(open(cpath, encoding='utf-8'))
+            except Exception:
+                continue
+            if not case.get('id'):
+                case['id'] = cid
+            case.setdefault('version', 1)
+            if not isinstance(case.get('version'), int):
+                case['version_text'] = case.get('version_text') or str(case.get('version'))
+                case['version'] = 1
+            case.setdefault('created_at', _now())
+            case.setdefault('updated_at', case.get('created_at'))
+            put_case(case)
+            stats['cases'] += 1
+            adir = os.path.join(cases_dir, cid, 'analyses')
+            if os.path.isdir(adir):
+                for name in os.listdir(adir):
+                    if not name.endswith('.json'):
+                        continue
+                    try:
+                        rec = json.load(open(os.path.join(adir, name), encoding='utf-8'))
+                    except Exception:
+                        continue
+                    if rec.get('id'):
+                        rec['case_id'] = cid
+                        put_analysis(rec)
+                        stats['analyses'] += 1
+    with _lock, _conn() as con:
+        con.execute("INSERT OR REPLACE INTO meta(key, value) VALUES('migrated_json_v1', ?)", (_now(),))
+    return {'migrated': True, **stats}

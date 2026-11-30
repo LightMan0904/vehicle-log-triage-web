@@ -23,10 +23,11 @@ from fastapi.staticfiles import StaticFiles
 
 import ai
 import pipeline
+import repo
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 STATIC = os.path.join(BASE, 'static')
-DATA = os.path.join(BASE, 'data')
+DATA = os.environ.get('TRIAGE_DATA_DIR') or os.path.join(BASE, 'data')
 CASES_DIR = os.path.join(DATA, 'cases')
 USERS_PATH = os.path.join(DATA, 'users.json')
 os.makedirs(CASES_DIR, exist_ok=True)
@@ -64,12 +65,11 @@ TRANSITIONS = {
 }
 MANUAL_TARGETS = {'done', 'dev_confirm', 'fixed', 'verified', 'closed', 'suspended'}
 SORTABLE = {'created_at', 'updated_at', 'event_time', 'grade', 'status', 'title'}
-MAX_UPLOAD_MB = 200
-MAX_FILES = 20
+MAX_UPLOAD_MB = int(os.environ.get('TRIAGE_MAX_UPLOAD_MB', '1024'))
+MAX_FILES = int(os.environ.get('TRIAGE_MAX_FILES', '50'))
 MAX_COMMENT_LEN = 2000
 EVENT_CAP = 300
 
-SESSIONS = {}  # token -> username (in-memory; restart = re-login)
 SESSION_DAYS = 7
 _case_locks = defaultdict(threading.Lock)
 
@@ -97,11 +97,11 @@ def save_json(path, data):
 
 
 def load_users():
-    return load_json(USERS_PATH, {})
+    return repo.load_users()
 
 
 def save_users(users):
-    save_json(USERS_PATH, users)
+    repo.save_users(users)
 
 
 def hash_pw(password, salt):
@@ -131,14 +131,14 @@ def is_admin(username):
 
 def set_session(response, username):
     token = secrets.token_urlsafe(24)
-    SESSIONS[token] = username
+    repo.put_session(token, username, time.time() + SESSION_DAYS * 86400)
     response.set_cookie('sid', token, max_age=SESSION_DAYS * 86400, httponly=True, samesite='lax')
     return response
 
 
 def current_user(request: Request):
     token = request.cookies.get('sid')
-    return SESSIONS.get(token) if token else None
+    return repo.get_session(token) if token else None
 
 
 def require_user(request: Request):
@@ -194,14 +194,17 @@ def _normalize_case(c):
 
 
 def load_case(cid):
-    p = os.path.join(case_dir(cid), 'case.json')
-    if not os.path.exists(p):
-        raise HTTPException(404, '案件不存在')
-    return _normalize_case(load_json(p, {}))
+    c = repo.get_case(cid)
+    if not c:
+        p = os.path.join(case_dir(cid), 'case.json')
+        if not os.path.exists(p):
+            raise HTTPException(404, '案件不存在')
+        c = load_json(p, {})
+    return _normalize_case(c)
 
 
 def save_case(case):
-    save_json(os.path.join(case_dir(case['id']), 'case.json'), case)
+    repo.put_case(case)
 
 
 def mutate_case(cid, fn):
@@ -225,40 +228,29 @@ def add_event(case, actor, type_, **payload):
 
 
 # ---------------- analysis records ----------------
-def analyses_dir(cid):
-    p = os.path.join(case_dir(cid), 'analyses')
-    os.makedirs(p, exist_ok=True)
-    return p
-
-
 def load_analysis(cid, aid):
-    p = os.path.join(analyses_dir(cid), aid + '.json')
-    if not os.path.exists(p):
+    rec = repo.get_analysis(aid)
+    if not rec or rec.get('case_id') != cid:
         raise HTTPException(404, '分析记录不存在')
-    return load_json(p, {})
+    return rec
 
 
 def save_analysis(cid, rec):
-    save_json(os.path.join(analyses_dir(cid), rec['id'] + '.json'), rec)
+    rec['case_id'] = cid
+    repo.put_analysis(rec)
 
 
 def update_analysis(cid, aid, **fields):
-    try:
-        rec = load_analysis(cid, aid)
-    except HTTPException:
+    rec = repo.get_analysis(aid)
+    if not rec:
         return
     rec.update(fields)
-    save_analysis(cid, rec)
+    repo.put_analysis(rec)
 
 
 def list_analyses(cid):
     out = []
-    for name in os.listdir(analyses_dir(cid)):
-        if not name.endswith('.json'):
-            continue
-        rec = load_json(os.path.join(analyses_dir(cid), name), {})
-        if not rec:
-            continue
+    for rec in repo.list_analyses(cid):
         out.append({
             'id': rec.get('id'), 'mode': rec.get('mode'), 'provider': rec.get('provider'),
             'model': rec.get('model'), 'status': rec.get('status'), 'created_by': rec.get('created_by'),
@@ -343,7 +335,8 @@ async def login(req: Request):
 @app.post('/api/auth/logout')
 async def logout(req: Request):
     token = req.cookies.get('sid')
-    SESSIONS.pop(token, None)
+    if token:
+        repo.delete_session(token)
     resp = JSONResponse({'ok': True})
     resp.delete_cookie('sid')
     return resp
@@ -449,12 +442,9 @@ def case_brief(c):
 def query_cases(username, q='', project='', module='', status='', grade='', mine=0,
                 assigned=0, deleted=False):
     items = []
-    for cid in os.listdir(CASES_DIR):
-        p = os.path.join(CASES_DIR, cid, 'case.json')
-        if not os.path.exists(p):
-            continue
+    for c in repo.all_cases():
         try:
-            c = _normalize_case(load_json(p, {}))
+            c = _normalize_case(c)
         except Exception:
             continue
         if not c:
@@ -696,6 +686,7 @@ def delete_case(cid: str, request: Request, hard: int = 0):
         if case.get('status') == 'analyzing':
             cancel_running(cid, username)
         shutil.rmtree(case_dir(cid), ignore_errors=True)
+        repo.delete_case(cid)
         return {'ok': True, 'hard': True}
     if case.get('owner') != username and not is_admin(username):
         raise HTTPException(403, '只有负责人或管理员可以删除')
@@ -761,24 +752,40 @@ async def upload(cid: str, req: Request, name: str):
     case = load_case(cid)
     if case.get('deleted_at'):
         raise HTTPException(400, '案件已删除')
-    if not name or '/' in name or '\\' in name:
+    if not name or '/' in name or '\\' in name or name in ('.', '..'):
         raise HTTPException(400, 'bad file name')
-    data = await req.body()
-    if not data:
-        raise HTTPException(400, 'empty file')
-    if len(data) > MAX_UPLOAD_MB * 1024 * 1024:
-        raise HTTPException(400, '文件超过 %d MB 限制' % MAX_UPLOAD_MB)
-    if len(case.get('files') or []) >= MAX_FILES and all(x['name'] != name for x in case.get('files') or []):
+    files = case.get('files') or []
+    if len(files) >= MAX_FILES and all(x['name'] != name for x in files):
         raise HTTPException(400, '单案最多 %d 个文件' % MAX_FILES)
-    with open(os.path.join(case_dir(cid), 'raw', name), 'wb') as f:
-        f.write(data)
+    raw = os.path.join(case_dir(cid), 'raw', name)
+    tmp = raw + '.part'
+    limit = MAX_UPLOAD_MB * 1024 * 1024
+    total = 0
+    try:
+        with open(tmp, 'wb') as f:
+            async for chunk in req.stream():
+                total += len(chunk)
+                if total > limit:
+                    raise HTTPException(413, '文件超过 %d MB 限制（可用 TRIAGE_MAX_UPLOAD_MB 调整）' % MAX_UPLOAD_MB)
+                f.write(chunk)
+        if total == 0:
+            raise HTTPException(400, 'empty file')
+        os.replace(tmp, raw)
+    except HTTPException:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+        raise
+    except Exception as e:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+        raise HTTPException(500, '上传失败：%s' % e)
     kind = kind_of(name)
 
     def fn(c):
         c['files'] = [x for x in c.get('files') or [] if x['name'] != name]
-        c['files'].append({'name': name, 'size': len(data), 'kind': kind,
+        c['files'].append({'name': name, 'size': total, 'kind': kind,
                            'uploaded_by': username, 'uploaded_at': now_str()})
-        add_event(c, username, 'upload', file=name, size=len(data))
+        add_event(c, username, 'upload', file=name, size=total)
     return mutate_case(cid, fn)
 
 
@@ -1089,7 +1096,18 @@ def get_report_xlsx(cid: str, request: Request):
 # ---------------- startup recovery ----------------
 @app.on_event('startup')
 def recover_stale_jobs():
-    for cid in os.listdir(CASES_DIR):
+    repo.init()
+    try:
+        mig = repo.migrate_from_json(CASES_DIR, USERS_PATH)
+        if mig.get('migrated'):
+            print('[storage] migrated JSON -> sqlite:', mig)
+    except Exception as e:
+        print('[storage] migration error:', e)
+    try:
+        repo.purge_sessions()
+    except Exception:
+        pass
+    for cid in repo.case_ids():
         try:
             c = load_case(cid)
         except HTTPException:
@@ -1125,7 +1143,12 @@ def index():
 
 @app.get('/api/health')
 def health():
-    return {'ok': True, 'version': '0.2.0', 'providers': len(ai.PROVIDERS)}
+    try:
+        counts = repo.counts()
+    except Exception:
+        counts = {}
+    return {'ok': True, 'version': '0.3.0', 'storage': 'sqlite',
+            'providers': len(ai.PROVIDERS), 'counts': counts}
 
 
 if __name__ == '__main__':
