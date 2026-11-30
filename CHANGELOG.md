@@ -1,5 +1,17 @@
 # 变更记录
 
+## v0.7.0 — 2026-11-30
+
+**数据备份与恢复（管理员）。**
+
+- 在线备份：用 SQLite 官方 backup API 生成一致性快照，打包为 zip（`triage.db` + `manifest.json`），manifest 含版本/时间/各表计数/db sha256
+- 备份包**不含原始日志附件**（`data/cases` 体积大，需单独备份；manifest 记录案件附件清单便于核对）
+- 自动清理：保留最近 20 份、最多 7 天
+- 恢复：管理员上传备份 zip，校验 zip 结构 / db sha256 / 各表计数 / `PRAGMA integrity_check` 后导入；恢复前自动保留旧库 `triage.db.bak-<时间>`，失败自动回滚
+- 恢复使用 SQLite backup API 原地写入，**兼容 Windows/WAL**（避免文件替换时被占用）；需要 `confirm=RESTORE` 二次确认
+- 管理页新增「备份与恢复」卡片；备份/恢复写入审计
+- 测试：新增 `tests/test_backup.py`（zip/sha256/计数、权限、恢复回滚、篡改拒绝、旧库保留、审计）；smoke 回归通过
+
 ## v0.6.2 — 2026-11-30
 
 **批量操作 + 案件 ID 冲突修复。**

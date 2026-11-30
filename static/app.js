@@ -1227,6 +1227,17 @@ async function renderAdmin() {
     <div class="row"><button class="primary" id="btn-ng-save">保存</button><button id="btn-ng-test">发送测试消息</button><span class="muted" id="ng-msg"></span></div>
   </div>
   <div class="card">
+    <h2>备份与恢复</h2>
+    <div class="muted" style="margin-bottom:8px">备份包含 SQLite 元数据库（用户/案件/分析/知识库/审计），<b>不含原始日志附件</b>（<code>data/cases</code> 请单独备份）。恢复会用备份覆盖当前数据库，覆盖前自动保留旧库 <code>.bak</code>。</div>
+    <div class="row">
+      <button class="primary" id="btn-backup">下载备份 .zip</button>
+      <span style="width:12px"></span>
+      <input type="file" id="restore-file" accept=".zip">
+      <button class="danger" id="btn-restore">恢复备份</button>
+      <span class="muted" id="restore-msg"></span>
+    </div>
+  </div>
+  <div class="card">
     <h2>用户与角色</h2>
     <div class="muted" style="margin-bottom:8px">角色：管理员（全部权限）· 测试（自己案件可编辑）· 开发（可见项目案件，只读+评论）· 只读（仅查看）。管理员不能修改自己。</div>
     <table><thead><tr><th>用户名</th><th style="width:130px">角色</th><th style="width:80px">状态</th><th>创建时间</th><th></th></tr></thead><tbody>${userRows}</tbody></table>
@@ -1317,6 +1328,27 @@ async function renderAdmin() {
     try {
       const r = await api('/api/admin/notify/test', { method: 'POST' });
       msg.textContent = r.ok ? '已发送：' + (r.detail || 'ok') : ('失败：' + (r.detail || ''));
+    } catch (e) { msg.textContent = '失败：' + e.message; }
+  };
+  document.getElementById('btn-backup').onclick = () => window.open('/api/admin/backup', '_blank');
+  document.getElementById('btn-restore').onclick = async () => {
+    const f = document.getElementById('restore-file').files[0];
+    const msg = document.getElementById('restore-msg');
+    if (!f) { msg.textContent = '先选择备份 zip'; return; }
+    if (!confirm('恢复会用备份覆盖当前数据库（原始日志不受影响），确定？')) return;
+    const typed = prompt('输入 RESTORE 确认恢复：');
+    if (typed !== 'RESTORE') { msg.textContent = '已取消'; return; }
+    msg.textContent = '恢复中…';
+    try {
+      const r = await fetch('/api/admin/restore?confirm=RESTORE', {
+        method: 'POST', body: f, headers: { 'Content-Type': 'application/octet-stream' },
+      });
+      const data = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(data.detail || ('HTTP ' + r.status));
+      alert('恢复成功。数据计数：' + JSON.stringify(data.restored_counts)
+        + '\n旧库备份：' + (data.safety_backup || '-'));
+      location.hash = '#/';
+      location.reload();
     } catch (e) { msg.textContent = '失败：' + e.message; }
   };
   document.getElementById('btn-audit').onclick = async () => {

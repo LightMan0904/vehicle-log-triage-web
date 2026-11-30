@@ -22,8 +22,10 @@ from datetime import datetime
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
+from starlette.background import BackgroundTask
 
 import ai
+import backup
 import dingtalk
 import knowledge
 import notify
@@ -932,6 +934,57 @@ def admin_test_notify(request: Request):
         raise HTTPException(400, '未配置 Webhook 地址')
     ok, detail = notify.send(dict(cfg, enabled=True), '【车载日志问题定位】测试消息')
     return {'ok': ok, 'detail': detail}
+
+
+# ---------------- admin: backup / restore ----------------
+MAX_RESTORE_BYTES = 100 * 1024 * 1024
+
+
+@app.get('/api/admin/backup')
+def admin_backup(request: Request):
+    actor = _require_admin(request)
+    out_dir = os.path.join(DATA, 'backups')
+    try:
+        path, manifest = backup.make_backup(out_dir)
+    except Exception as e:
+        raise HTTPException(500, '生成备份失败：%s' % e)
+    backup.prune_backups(out_dir)
+    audit(request, actor, 'admin_backup', 'backup', None,
+          {'filename': manifest['filename'], 'size': manifest['zip_size'],
+           'counts': manifest['counts']})
+    return FileResponse(path, filename=manifest['filename'], media_type='application/zip',
+                        background=BackgroundTask(os.remove, path))
+
+
+@app.post('/api/admin/restore')
+async def admin_restore(request: Request, confirm: str = ''):
+    actor = _require_admin(request)
+    if confirm != 'RESTORE':
+        raise HTTPException(400, '需要 confirm=RESTORE 参数确认恢复操作')
+    body = await request.body()
+    if not body:
+        raise HTTPException(400, '没有收到备份文件')
+    if len(body) > MAX_RESTORE_BYTES:
+        raise HTTPException(413, '备份文件超过 100 MB')
+    tmp_root = os.path.join(DATA, 'tmp')
+    os.makedirs(tmp_root, exist_ok=True)
+    zip_path = os.path.join(tmp_root, 'restore-%s.zip' % secrets.token_hex(4))
+    with open(zip_path, 'wb') as f:
+        f.write(body)
+    try:
+        result = backup.restore(zip_path)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    except Exception as e:
+        raise HTTPException(500, '恢复失败：%s' % e)
+    finally:
+        if os.path.exists(zip_path):
+            os.remove(zip_path)
+    audit(request, actor, 'admin_restore', 'backup', None,
+          {'filename': result['manifest'].get('filename'), 'counts': result['restored_counts']})
+    return {'ok': True, 'restored_counts': result['restored_counts'],
+            'safety_backup': result['safety_backup'],
+            'note': '数据库已恢复；原始日志文件不会被覆盖。如登录状态异常请重新登录。'}
 
 
 # ---------------- case query helpers ----------------
@@ -2034,7 +2087,7 @@ def health():
         counts = repo.counts()
     except Exception:
         counts = {}
-    return {'ok': True, 'version': '0.6.2', 'storage': 'sqlite',
+    return {'ok': True, 'version': '0.7.0', 'storage': 'sqlite',
             'providers': len(ai.PROVIDERS), 'counts': counts,
             'dingtalk': {'configured': dingtalk.public_config()['configured'],
                          'enabled': dingtalk.public_config()['enabled']},

@@ -38,10 +38,23 @@ def _conn():
     return con
 
 
+def backup_to(path):
+    """Consistent online backup of the SQLite DB to `path` (stdlib backup API)."""
+    src = _conn()
+    try:
+        dst = sqlite3.connect(path)
+        try:
+            with dst:
+                src.backup(dst)
+        finally:
+            dst.close()
+    finally:
+        src.close()
+
+
 def init():
     with _conn() as con:
-        con.executescript('''
-        CREATE TABLE IF NOT EXISTS users (
+        con.executescript('''        CREATE TABLE IF NOT EXISTS users (
             username TEXT PRIMARY KEY,
             data     TEXT NOT NULL
         );
