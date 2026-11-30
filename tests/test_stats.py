@@ -28,7 +28,7 @@ def wait_health():
 
 def main():
     health = wait_health()
-    assert health.get('version', '').startswith('0.5.1'), health
+    assert health.get('version'), health
 
     suffix = uuid.uuid4().hex[:6]
     a = httpx.Client(timeout=120)

@@ -943,6 +943,9 @@ def case_brief(c):
         'output_mode': c.get('output_mode'), 'owner': c.get('owner'), 'assignee': c.get('assignee'),
         'created_at': c.get('created_at'), 'updated_at': c.get('updated_at'),
         'deleted_at': c.get('deleted_at'), 'version': c.get('version'),
+        'merged_into': c.get('merged_into') or None,
+        'links': list(c.get('links') or []),
+        'merged_from': list(c.get('merged_from') or []),
         'tokens_in': u.get('prompt_tokens', 0), 'tokens_out': u.get('completion_tokens', 0),
         'summary': ((c.get('result') or {}).get('boundary') or {}).get('conclusion')
                    or (c.get('result') or {}).get('summary', ''),
@@ -962,6 +965,8 @@ def query_cases(username, q='', project='', module='', status='', grade='', mine
         if not is_admin(username) and not can_view_case(c, username):
             continue
         if bool(c.get('deleted_at')) != deleted:
+            continue
+        if not deleted and c.get('merged_into'):
             continue
         if mine and c.get('owner') != username:
             continue
@@ -1055,7 +1060,8 @@ def export_cases(request: Request, q: str = '', project: str = '', module: str =
     ws = wb.active
     ws.title = '问题案件'
     headers = ['案件ID', '标题', '项目', '模块', '问题时间', '时间口径', '分级', '状态',
-               '负责人', '当前指派', '创建时间', '更新时间', '输入tokens', '输出tokens', '结论/定界']
+               '负责人', '当前指派', '创建时间', '更新时间', '关联案件', '合并状态',
+               '输入tokens', '输出tokens', '结论/定界']
     ws.append(headers)
     thin = Side(style='thin', color='C9C9C9')
     border = Border(left=thin, right=thin, top=thin, bottom=thin)
@@ -1067,12 +1073,19 @@ def export_cases(request: Request, q: str = '', project: str = '', module: str =
         cell.border = border
     for c in items:
         b = case_brief(c)
+        if b.get('merged_into'):
+            merge_state = '已合并到 %s' % b['merged_into']
+        elif b.get('merged_from'):
+            merge_state = '含 %d 个合并案件' % len(b['merged_from'])
+        else:
+            merge_state = '无'
         ws.append([b['id'], b['title'], b.get('project') or '', b.get('module') or '',
                    b.get('event_time') or '', '设备时间' if b.get('time_type') == 'device' else 'PC时间',
                    b.get('grade') or '', b.get('status_label') or '', b.get('owner') or '',
                    b.get('assignee') or '', b.get('created_at') or '', b.get('updated_at') or '',
+                   ','.join(b.get('links') or []), merge_state,
                    b.get('tokens_in') or 0, b.get('tokens_out') or 0, (b.get('summary') or '')[:300]])
-    widths = [30, 30, 14, 14, 20, 10, 8, 12, 10, 10, 20, 20, 10, 10, 60]
+    widths = [30, 30, 14, 14, 20, 10, 8, 12, 10, 10, 20, 20, 30, 20, 10, 10, 60]
     for i, w in enumerate(widths, start=1):
         ws.column_dimensions[get_column_letter(i)].width = w
     for row in ws.iter_rows(min_row=2):
@@ -1616,6 +1629,117 @@ async def similar_preview(request: Request):
     return {'items': similar.rank(probe, query_cases(username), limit=int(body.get('limit') or 5))}
 
 
+# ---------------- case links / merge ----------------
+@app.post('/api/cases/{cid}/links')
+async def link_case(cid: str, request: Request):
+    username = require_user(request)
+    body = await request.json()
+    target = (body.get('target') or '').strip()
+    if target == cid:
+        raise HTTPException(400, '不能关联案件自身')
+    case = load_case(cid)
+    require_edit(case, username)
+    other = load_case(target)
+    require_view(other, username)
+    if case.get('merged_into') or other.get('merged_into'):
+        raise HTTPException(400, '已合并的案件不能新增关联')
+
+    def fn_a(c):
+        links = c.setdefault('links', [])
+        if target not in links:
+            links.append(target)
+            add_event(c, username, 'link_add', target=target)
+
+    def fn_b(c):
+        links = c.setdefault('links', [])
+        if cid not in links:
+            links.append(cid)
+            add_event(c, username, 'link_add', target=cid)
+
+    mutate_case(cid, fn_a)
+    mutate_case(target, fn_b)
+    audit(request, username, 'case_link_add', 'case', cid, {'target': target})
+    return {'ok': True, 'links': load_case(cid).get('links') or []}
+
+
+@app.delete('/api/cases/{cid}/links/{target}')
+def unlink_case(cid: str, target: str, request: Request):
+    username = require_user(request)
+    case = load_case(cid)
+    require_edit(case, username)
+
+    def fn_a(c):
+        c['links'] = [x for x in c.get('links') or [] if x != target]
+        add_event(c, username, 'link_remove', target=target)
+
+    def fn_b(c):
+        c['links'] = [x for x in c.get('links') or [] if x != cid]
+        add_event(c, username, 'link_remove', target=cid)
+
+    mutate_case(cid, fn_a)
+    if load_case(target):
+        mutate_case(target, fn_b)
+    audit(request, username, 'case_link_remove', 'case', cid, {'target': target})
+    return {'ok': True}
+
+
+@app.post('/api/cases/{cid}/merge')
+async def merge_case(cid: str, request: Request):
+    username = require_user(request)
+    body = await request.json()
+    target = (body.get('target') or '').strip()
+    if target == cid:
+        raise HTTPException(400, '不能合并案件自身')
+    master = load_case(cid)
+    require_edit(master, username)
+    child = load_case(target)
+    require_edit(child, username)
+    if master.get('merged_into'):
+        raise HTTPException(400, '主案件已被合并，不能作为合并目标')
+    if child.get('merged_into'):
+        raise HTTPException(400, '该案件已被合并')
+    if cid in (child.get('merged_from') or []):
+        raise HTTPException(400, '存在循环合并')
+
+    def fn_m(c):
+        c.setdefault('merged_from', [])
+        if target not in c['merged_from']:
+            c['merged_from'].append(target)
+        add_event(c, username, 'merge_in', target=target)
+
+    def fn_c(c):
+        c['merged_into'] = cid
+        add_event(c, username, 'merged', master=cid)
+
+    mutate_case(cid, fn_m)
+    mutate_case(target, fn_c)
+    audit(request, username, 'case_merge', 'case', cid, {'target': target})
+    return {'ok': True, 'case': load_case(cid)}
+
+
+@app.post('/api/cases/{cid}/unmerge')
+def unmerge_case(cid: str, request: Request):
+    username = require_user(request)
+    case = load_case(cid)
+    require_edit(case, username)
+    master_id = case.get('merged_into')
+    if not master_id:
+        raise HTTPException(400, '该案件未合并')
+    if load_case(master_id):
+        def fn_m(c):
+            c['merged_from'] = [x for x in c.get('merged_from') or [] if x != cid]
+            add_event(c, username, 'unmerge', target=cid)
+        mutate_case(master_id, fn_m)
+
+    def fn_c(c):
+        c['merged_into'] = None
+        add_event(c, username, 'unmerged', master=master_id)
+
+    mutate_case(cid, fn_c)
+    audit(request, username, 'case_unmerge', 'case', cid, {'master': master_id})
+    return {'ok': True}
+
+
 @app.get('/api/cases/{cid}/evidence')
 def get_evidence(cid: str, request: Request):
     username = require_user(request)
@@ -1738,7 +1862,7 @@ def health():
         counts = repo.counts()
     except Exception:
         counts = {}
-    return {'ok': True, 'version': '0.5.2', 'storage': 'sqlite',
+    return {'ok': True, 'version': '0.6.0', 'storage': 'sqlite',
             'providers': len(ai.PROVIDERS), 'counts': counts,
             'dingtalk': {'configured': dingtalk.public_config()['configured'],
                          'enabled': dingtalk.public_config()['enabled']},

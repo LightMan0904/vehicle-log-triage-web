@@ -13,6 +13,8 @@ const EVENT_LABELS = {
   preprocess_start: '开始预处理', preprocess_done: '预处理完成', preprocess_error: '预处理失败',
   analyze_start: '开始分析', analyze_done: '分析完成', analyze_error: '分析失败',
   analyze_timeout: '分析超时', analyze_cancel: '取消分析', analyze_interrupted: '分析中断',
+  link_add: '关联案件', link_remove: '取消关联', merge_in: '合并入本案',
+  merged: '已合并', unmerge: '取消合并', unmerged: '取消合并',
 };
 
 function esc(s) {
@@ -589,6 +591,20 @@ async function renderCase(id) {
   const u = c.usage || {};
   const analyzing = !!c.active_analysis || c.status === 'analyzing';
   const canEdit = !!(me.is_admin || c.owner === me.username);
+  const linkIds = c.links || [];
+  const mergedFromIds = c.merged_from || [];
+  const mergedBanner = c.merged_into
+    ? '<div class="notice warn">该案件已合并到 <a href="#/case/' + encodeURIComponent(c.merged_into) + '" data-case-title="' + esc(c.merged_into) + '">主案件</a>：默认列表不显示，数据保留。'
+      + (canEdit ? ' <button class="mini" id="btn-unmerge-self">取消合并</button>' : '') + '</div>'
+    : '';
+  const linkRows = linkIds.length
+    ? linkIds.map(x => '<div class="filerow"><a href="#/case/' + encodeURIComponent(x) + '" data-case-title="' + esc(x) + '">' + esc(x) + '</a><span class="grow"></span>'
+      + (canEdit ? '<button class="mini danger" data-unlink="' + esc(x) + '">取消关联</button>' : '') + '</div>').join('')
+    : '<span class="muted">暂无关联案件</span>';
+  const mergedRows = mergedFromIds.length
+    ? mergedFromIds.map(x => '<div class="filerow"><a href="#/case/' + encodeURIComponent(x) + '" data-case-title="' + esc(x) + '">' + esc(x) + '</a><span class="grow"></span>'
+      + (canEdit ? '<button class="mini" data-unmerge-child="' + esc(x) + '">取消合并</button>' : '') + '</div>').join('')
+    : '<span class="muted">没有合并进来的案件</span>';
   const canManual = cat.transitions[c.status] || [];
   const manualTargets = cat.manual_targets.filter(t => canManual.includes(t));
   const statusSelect = !canEdit
@@ -621,6 +637,7 @@ async function renderCase(id) {
       <button id="btn-xlsx">导出六字段 .xlsx</button>
       ${!canEdit ? '' : (c.deleted_at ? '<button id="btn-restore">恢复</button>' : '<button class="danger" id="btn-delete">删除</button>')}
     </div>
+    ${mergedBanner}
     <div class="muted" style="margin:8px 0">
       时间 ${esc(c.event_time)}（${c.time_type === 'device' ? '设备时间' : 'PC 时间'}） ·
       项目/模块 ${esc(c.project || '-')} / ${esc(c.module || '-')} ·
@@ -653,6 +670,16 @@ async function renderCase(id) {
   <div class="card" id="result"><div class="spinner"></div></div>
   <div class="card"><h2>知识库参考 <a class="muted" style="font-weight:400;font-size:12px" href="#/knowledge">去管理</a></h2>${knHtml}</div>
   <div class="card"><h2>相似历史案件</h2><div id="similar-box" class="muted">查询中…</div></div>
+  <div class="card">
+    <h2>关联案件</h2>
+    ${linkRows}
+    ${canEdit ? '<div class="row" style="margin-top:8px"><input id="link-target" placeholder="输入要关联的案件 ID（从案件 URL 复制）" style="width:320px"><button id="btn-link-add">添加关联</button></div>' : ''}
+  </div>
+  <div class="card">
+    <h2>合并管理</h2>
+    ${mergedRows}
+    ${canEdit && !c.merged_into ? '<div class="row" style="margin-top:8px"><input id="merge-target" placeholder="输入要合并到本案的案件 ID" style="width:320px"><button id="btn-merge-add">合并到本案</button></div><div class="muted">合并后目标案件默认从列表隐藏，数据/附件保留，可随时取消合并。</div>' : ''}
+  </div>
   <div class="card"><h2>历史分析</h2>${analyses.length ? '<table><thead><tr><th>时间</th><th>模式</th><th>模型</th><th>状态</th><th>结论</th><th></th></tr></thead><tbody>' + anaRows + '</tbody></table>' : '<span class="muted">暂无分析记录</span>'}</div>
   <div class="card"><h2>附件</h2>${files}</div>
   <div class="card"><h2>评论</h2><div id="comments">${comments}</div>
@@ -722,6 +749,42 @@ async function renderCase(id) {
     try { const rec = await api('/api/cases/' + encodeURIComponent(id) + '/analyses/' + encodeURIComponent(b.dataset.ana)); renderResult(rec.result || {}, '历史分析 · ' + (rec.started_at || '')); }
     catch (e) { toast(e.message); }
   });
+
+  const caseTitle = async (cid) => {
+    try { const x = await api('/api/cases/' + encodeURIComponent(cid)); return x.title || cid; }
+    catch (e) { return cid; }
+  };
+  app.querySelectorAll('[data-case-title]').forEach(el => {
+    caseTitle(el.dataset.caseTitle).then(t => { if (el) el.textContent = t; });
+  });
+  const unmergeSelf = document.getElementById('btn-unmerge-self');
+  if (unmergeSelf) unmergeSelf.onclick = async () => {
+    try { await api('/api/cases/' + encodeURIComponent(id) + '/unmerge', { method: 'POST' }); toast('已取消合并'); renderCase(id); }
+    catch (e) { toast(e.message); }
+  };
+  app.querySelectorAll('[data-unlink]').forEach(b => b.onclick = async () => {
+    try { await api('/api/cases/' + encodeURIComponent(id) + '/links/' + encodeURIComponent(b.dataset.unlink), { method: 'DELETE' }); toast('已取消关联'); renderCase(id); }
+    catch (e) { toast(e.message); }
+  });
+  app.querySelectorAll('[data-unmerge-child]').forEach(b => b.onclick = async () => {
+    try { await api('/api/cases/' + encodeURIComponent(b.dataset.unmergeChild) + '/unmerge', { method: 'POST' }); toast('已取消合并'); renderCase(id); }
+    catch (e) { toast(e.message); }
+  });
+  const linkAddBtn = document.getElementById('btn-link-add');
+  if (linkAddBtn) linkAddBtn.onclick = async () => {
+    const t = document.getElementById('link-target').value.trim();
+    if (!t) return;
+    try { await api('/api/cases/' + encodeURIComponent(id) + '/links', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ target: t }) }); toast('已关联'); renderCase(id); }
+    catch (e) { toast(e.message); }
+  };
+  const mergeAddBtn = document.getElementById('btn-merge-add');
+  if (mergeAddBtn) mergeAddBtn.onclick = async () => {
+    const t = document.getElementById('merge-target').value.trim();
+    if (!t) return;
+    if (!confirm('确定把该案件合并到本案？合并后默认列表隐藏目标案件。')) return;
+    try { await api('/api/cases/' + encodeURIComponent(id) + '/merge', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ target: t }) }); toast('已合并'); renderCase(id); }
+    catch (e) { toast(e.message); }
+  };
 
   if (c.result) renderResult(c.result, '最新分析');
   else document.getElementById('result').innerHTML = '<div class="muted">还没有分析结果，点右上角「AI 分析」。</div>';

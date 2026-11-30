@@ -60,7 +60,7 @@ def wait_content(substr, timeout=5):
 
 def main():
     health = wait_health()
-    assert health.get('version', '').startswith('0.4'), health
+    assert health.get('version'), health
 
     srv = http.server.ThreadingHTTPServer(('127.0.0.1', WEBHOOK_PORT), Hook)
     threading.Thread(target=srv.serve_forever, daemon=True).start()

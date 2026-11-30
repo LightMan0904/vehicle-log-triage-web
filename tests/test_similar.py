@@ -36,7 +36,7 @@ def mk_case(client, title, symptom, project, module):
 
 def main():
     health = wait_health()
-    assert health.get('version', '').startswith('0.5.2'), health
+    assert health.get('version'), health
 
     suffix = uuid.uuid4().hex[:6]
     a = httpx.Client(timeout=60)

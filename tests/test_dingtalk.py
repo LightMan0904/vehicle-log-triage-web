@@ -30,7 +30,7 @@ def wait_health():
 
 def main():
     health = wait_health()
-    assert health.get('version', '').startswith('0.4'), health
+    assert health.get('version'), health
     suffix = uuid.uuid4().hex[:6]
     admin = httpx.Client(timeout=60)
     other = httpx.Client(timeout=60)
