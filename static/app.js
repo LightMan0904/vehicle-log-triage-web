@@ -1,4 +1,4 @@
-/* 车载日志问题定位控制台 - frontend (v0.2) */
+/* 车载日志问题定位控制台 - frontend (v0.6.2) */
 const app = document.getElementById('app');
 let pollTimer = null;
 let toastTimer = null;
@@ -6,6 +6,7 @@ let me = null;
 let providers = null;
 let cat = { status_labels: {}, transitions: {}, manual_targets: [] };
 let facets = { projects: [], modules: [] };
+let usersCache = null;
 const listState = { q: '', project: '', module: '', status: '', grade: '', mine: false, assigned: false, sort: 'updated_at', order: 'desc', page: 1, page_size: 20, trash: false };
 const EVENT_LABELS = {
   create: '创建', update: '编辑', assign: '指派', delete: '删除', restore: '恢复',
@@ -326,6 +327,7 @@ function listQuery() {
 async function renderCases() {
   app.innerHTML = '<div class="card"><div class="spinner"></div>加载中…</div>';
   await getFacets();
+  usersCache = await api('/api/users').catch(() => []);
   const opt = (arr, cur) => arr.map(x => `<option value="${esc(x)}" ${x === cur ? 'selected' : ''}>${esc(x)}</option>`).join('');
   const st = listState;
   app.innerHTML = `
@@ -395,10 +397,20 @@ async function loadCases() {
       box.innerHTML = '<div class="muted">' + (st.trash ? '回收站是空的。' : '没有符合条件的案件。') + '</div>';
       return;
     }
+    const statusOpts = cat.manual_targets.map(t => '<option value="' + t + '">' + esc(cat.status_labels[t] || t) + '</option>').join('');
+    const batchBar = st.trash ? '' : '<div class="row" id="batch-bar" style="margin-bottom:8px">'
+      + '<span class="muted" id="sel-count">已选 0 个</span>'
+      + '<select id="batch-assignee"><option value="">指派给…</option>'
+      + (usersCache || []).map(u => '<option value="' + esc(u.username) + '">' + esc(u.username) + '</option>').join('') + '</select>'
+      + '<button id="btn-batch-assign">批量指派</button>'
+      + '<select id="batch-status"><option value="">目标状态…</option>' + statusOpts + '</select>'
+      + '<button id="btn-batch-status">批量变更状态</button>'
+      + '<button id="btn-batch-defect">批量导出缺陷单</button></div>';
     let rows = '';
     for (const c of data.items) {
       const open = '<a href="#/case/' + encodeURIComponent(c.id) + '">' + esc(c.title) + '</a>';
       rows += '<tr>'
+        + (st.trash ? '' : '<td><input type="checkbox" class="rowchk" value="' + esc(c.id) + '"></td>')
         + '<td>' + esc(c.event_time || '-') + '</td>'
         + '<td>' + open + '</td>'
         + '<td>' + esc(c.project || '-') + '</td>'
@@ -414,7 +426,9 @@ async function loadCases() {
         + '</tr>';
     }
     const pages = Math.max(1, Math.ceil(data.total / (data.page_size || 20)));
-    box.innerHTML = '<table><thead><tr><th>问题时间</th><th>标题</th><th>项目</th><th>模块</th><th>分级</th><th>状态</th><th>指派</th><th>tokens</th><th>操作</th></tr></thead><tbody>'
+    box.innerHTML = batchBar + '<table><thead><tr>'
+      + (st.trash ? '' : '<th><input type="checkbox" id="chk-all"></th>')
+      + '<th>问题时间</th><th>标题</th><th>项目</th><th>模块</th><th>分级</th><th>状态</th><th>指派</th><th>tokens</th><th>操作</th></tr></thead><tbody>'
       + rows + '</tbody></table>'
       + '<div class="row pager"><span class="muted">共 ' + data.total + ' 条 · 第 ' + data.page + '/' + pages + ' 页</span><span class="grow"></span>'
       + '<button id="pg-prev" ' + (data.page <= 1 ? 'disabled' : '') + '>上一页</button>'
@@ -422,6 +436,44 @@ async function loadCases() {
     const prev = document.getElementById('pg-prev'), next = document.getElementById('pg-next');
     prev.onclick = () => { if (st.page > 1) { st.page--; loadCases(); } };
     next.onclick = () => { if (st.page < pages) { st.page++; loadCases(); } };
+    if (!st.trash) {
+      const selIds = () => Array.from(box.querySelectorAll('.rowchk:checked')).map(x => x.value);
+      const updateCount = () => {
+        const el = document.getElementById('sel-count');
+        if (el) el.textContent = '已选 ' + selIds().length + ' 个';
+      };
+      const chkAll = document.getElementById('chk-all');
+      if (chkAll) chkAll.onchange = () => { box.querySelectorAll('.rowchk').forEach(x => x.checked = chkAll.checked); updateCount(); };
+      box.querySelectorAll('.rowchk').forEach(x => x.onchange = updateCount);
+      const batchResult = (r, label) => {
+        const failed = r.results.filter(x => !x.ok);
+        toast(label + '：成功 ' + r.ok + ' / ' + r.results.length
+          + (failed.length ? '，失败 ' + failed.length + '（' + failed.map(f => f.error).slice(0, 2).join('；') + '）' : ''));
+      };
+      document.getElementById('btn-batch-assign').onclick = async () => {
+        const ids = selIds(), assignee = document.getElementById('batch-assignee').value;
+        if (!ids.length) { toast('先勾选案件'); return; }
+        if (!assignee) { toast('选择指派对象'); return; }
+        try {
+          const r = await api('/api/batch/assign', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ids, assignee }) });
+          batchResult(r, '批量指派'); loadCases();
+        } catch (e) { toast(e.message); }
+      };
+      document.getElementById('btn-batch-status').onclick = async () => {
+        const ids = selIds(), status = document.getElementById('batch-status').value;
+        if (!ids.length) { toast('先勾选案件'); return; }
+        if (!status) { toast('选择目标状态'); return; }
+        try {
+          const r = await api('/api/batch/status', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ids, status }) });
+          batchResult(r, '批量变更状态'); loadCases();
+        } catch (e) { toast(e.message); }
+      };
+      document.getElementById('btn-batch-defect').onclick = () => {
+        const ids = selIds();
+        if (!ids.length) { toast('先勾选案件'); return; }
+        window.open('/api/batch/defect.csv?ids=' + encodeURIComponent(ids.join(',')), '_blank');
+      };
+    }
     box.querySelectorAll('[data-restore]').forEach(b => b.onclick = async () => {
       try { await api('/api/cases/' + encodeURIComponent(b.dataset.restore) + '/restore', { method: 'POST' }); toast('已恢复'); loadCases(); }
       catch (e) { toast(e.message); }

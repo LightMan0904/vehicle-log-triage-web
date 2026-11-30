@@ -1113,7 +1113,11 @@ async def create_case(request: Request):
         raise HTTPException(400, 'title required')
     stamp = datetime.now().strftime('%Y%m%d-%H%M%S')
     slug = re.sub(r'[^a-zA-Z0-9]+', '-', body.get('title', ''))[:24].strip('-').lower()
-    cid = stamp + ('-' + slug if slug else '')
+    # Always append a random suffix: Chinese titles reduce to the same slug (or empty),
+    # so timestamp+slug alone can collide for two cases created in the same second.
+    cid = stamp + '-' + (slug[:16] if slug else 'case') + '-' + secrets.token_hex(3)
+    while repo.get_case(cid):
+        cid = stamp + '-' + (slug[:16] if slug else 'case') + '-' + secrets.token_hex(3)
     os.makedirs(os.path.join(CASES_DIR, cid, 'raw'), exist_ok=True)
     os.makedirs(os.path.join(CASES_DIR, cid, 'txt'), exist_ok=True)
     assignee = (body.get('assignee') or '').strip() or username
@@ -1823,11 +1827,12 @@ def get_report_xlsx(cid: str, request: Request):
     return FileResponse(xlsx, filename='six-fields.xlsx')
 
 
-@app.get('/api/cases/{cid}/defect.csv')
-def export_defect(cid: str, request: Request):
-    username = require_user(request)
-    case = load_case(cid)
-    require_view(case, username)
+DEFECT_HEADERS = ['标题', '项目', '模块', '设备版本', '问题时间', '时间口径', '分级', '状态',
+                  '现象描述', '定界结论', '定界层', '归属方', '置信度', '分层定界',
+                  '疑似机制（待开发确认）', '待确认项', '关联案件', '合并状态', '附件清单', '案件ID']
+
+
+def defect_row(case):
     r = case.get('result') or {}
     b = r.get('boundary') or {}
     layers = '；'.join('%s：%s' % (x.get('layer') or '', x.get('verdict') or '')
@@ -1839,26 +1844,140 @@ def export_defect(cid: str, request: Request):
         merge = '含 %d 个合并案件' % len(case['merged_from'])
     else:
         merge = '无'
-    headers = ['标题', '项目', '模块', '设备版本', '问题时间', '时间口径', '分级', '状态',
-               '现象描述', '定界结论', '定界层', '归属方', '置信度', '分层定界',
-               '疑似机制（待开发确认）', '待确认项', '关联案件', '合并状态', '附件清单', '案件ID']
-    row = [case.get('title') or '', case.get('project') or '', case.get('module') or '',
-           case.get('version_text') or '', case.get('event_time') or '',
-           '设备时间' if case.get('time_type') == 'device' else 'PC时间',
-           case.get('grade') or '', STATUS_LABELS.get(case.get('status'), case.get('status') or ''),
-           case.get('symptom') or '', b.get('conclusion') or r.get('summary') or '',
-           b.get('layer') or '', b.get('side') or '', b.get('confidence') or '',
-           layers, r.get('suspected_mechanism') or '', pending,
-           ','.join(case.get('links') or []), merge,
-           '；'.join(x['name'] for x in case.get('files') or []), cid]
+    return [case.get('title') or '', case.get('project') or '', case.get('module') or '',
+            case.get('version_text') or '', case.get('event_time') or '',
+            '设备时间' if case.get('time_type') == 'device' else 'PC时间',
+            case.get('grade') or '', STATUS_LABELS.get(case.get('status'), case.get('status') or ''),
+            case.get('symptom') or '', b.get('conclusion') or r.get('summary') or '',
+            b.get('layer') or '', b.get('side') or '', b.get('confidence') or '',
+            layers, r.get('suspected_mechanism') or '', pending,
+            ','.join(case.get('links') or []), merge,
+            '；'.join(x['name'] for x in case.get('files') or []), case.get('id') or '']
+
+
+def _defect_csv_response(rows, filename):
     buf = io.StringIO()
     writer = csv.writer(buf)
-    writer.writerow(headers)
-    writer.writerow(row)
+    writer.writerow(DEFECT_HEADERS)
+    writer.writerows(rows)
     data = '\ufeff' + buf.getvalue()
-    audit(request, username, 'case_export_defect', 'case', cid)
     return Response(content=data.encode('utf-8'), media_type='text/csv; charset=utf-8',
-                    headers={'Content-Disposition': 'attachment; filename="defect-%s.csv"' % cid})
+                    headers={'Content-Disposition': 'attachment; filename="%s"' % filename})
+
+
+@app.get('/api/cases/{cid}/defect.csv')
+def export_defect(cid: str, request: Request):
+    username = require_user(request)
+    case = load_case(cid)
+    require_view(case, username)
+    audit(request, username, 'case_export_defect', 'case', cid)
+    return _defect_csv_response([defect_row(case)], 'defect-%s.csv' % cid)
+
+
+@app.get('/api/batch/defect.csv')
+def export_defect_batch(request: Request, ids: str = ''):
+    username = require_user(request)
+    id_list = [x.strip() for x in (ids or '').split(',') if x.strip()][:100]
+    if not id_list:
+        raise HTTPException(400, '没有选择案件')
+    rows, skipped = [], []
+    for cid in id_list:
+        try:
+            case = load_case(cid)
+        except HTTPException:
+            skipped.append(cid)
+            continue
+        if not can_view_case(case, username):
+            skipped.append(cid)
+            continue
+        rows.append(defect_row(case))
+    audit(request, username, 'case_defect_batch_export', 'batch', None,
+          {'requested': len(id_list), 'exported': len(rows), 'skipped': len(skipped)})
+    return _defect_csv_response(rows, 'defects-batch.csv')
+
+
+@app.post('/api/batch/assign')
+async def batch_assign(request: Request):
+    username = require_user(request)
+    body = await request.json()
+    ids = [str(x) for x in (body.get('ids') or [])][:100]
+    target = (body.get('assignee') or '').strip()
+    if not ids:
+        raise HTTPException(400, '没有选择案件')
+    if target not in load_users():
+        raise HTTPException(400, '指派用户不存在')
+    results = []
+    for cid in ids:
+        try:
+            case = load_case(cid)
+            require_edit(case, username)
+            if case.get('deleted_at'):
+                raise HTTPException(400, '案件已删除')
+            if case.get('status') == 'analyzing':
+                raise HTTPException(409, '分析中不能指派')
+
+            def fn(c):
+                old = c.get('assignee')
+                c['assignee'] = target
+                add_event(c, username, 'assign', assignee=target, previous=old)
+
+            mutate_case(cid, fn)
+            if target != username:
+                push_user_notification(target, 'assign', '你被指派了案件：%s' % (case.get('title') or cid),
+                                       '来自 %s（批量）' % username, cid)
+            audit(request, username, 'case_assign', 'case', cid, {'assignee': target, 'batch': True})
+            results.append({'id': cid, 'ok': True})
+        except HTTPException as e:
+            results.append({'id': cid, 'ok': False, 'error': e.detail})
+        except Exception as e:
+            results.append({'id': cid, 'ok': False, 'error': str(e)[:200]})
+    audit(request, username, 'case_batch_assign', 'batch', None,
+          {'count': len(ids), 'assignee': target, 'ok': sum(1 for r in results if r['ok'])})
+    return {'results': results, 'ok': sum(1 for r in results if r['ok'])}
+
+
+@app.post('/api/batch/status')
+async def batch_status(request: Request):
+    username = require_user(request)
+    body = await request.json()
+    ids = [str(x) for x in (body.get('ids') or [])][:100]
+    target = body.get('status')
+    reason = (body.get('reason') or '').strip()
+    if not ids:
+        raise HTTPException(400, '没有选择案件')
+    if target not in MANUAL_TARGETS:
+        raise HTTPException(400, '不允许批量设置为 %s' % target)
+    results = []
+    for cid in ids:
+        try:
+            case = load_case(cid)
+            require_edit(case, username)
+            if case.get('deleted_at'):
+                raise HTTPException(400, '案件已删除')
+            cur = case.get('status')
+            if cur == 'analyzing':
+                raise HTTPException(409, '分析中不能变更状态')
+            if target not in TRANSITIONS.get(cur, []):
+                raise HTTPException(400, '不允许从「%s」变更为「%s」' % (
+                    STATUS_LABELS.get(cur, cur), STATUS_LABELS.get(target, target)))
+
+            def fn(c):
+                c['status'] = target
+                c.setdefault('status_history', []).append(
+                    {'from': cur, 'to': target, 'by': username, 'at': now_str(), 'reason': reason})
+                add_event(c, username, 'status', **{'from': cur, 'to': target, 'reason': reason})
+
+            mutate_case(cid, fn)
+            audit(request, username, 'case_status', 'case', cid,
+                  {'from': cur, 'to': target, 'batch': True})
+            results.append({'id': cid, 'ok': True})
+        except HTTPException as e:
+            results.append({'id': cid, 'ok': False, 'error': e.detail})
+        except Exception as e:
+            results.append({'id': cid, 'ok': False, 'error': str(e)[:200]})
+    audit(request, username, 'case_batch_status', 'batch', None,
+          {'count': len(ids), 'status': target, 'ok': sum(1 for r in results if r['ok'])})
+    return {'results': results, 'ok': sum(1 for r in results if r['ok'])}
 
 
 # ---------------- startup recovery ----------------
@@ -1915,7 +2034,7 @@ def health():
         counts = repo.counts()
     except Exception:
         counts = {}
-    return {'ok': True, 'version': '0.6.1', 'storage': 'sqlite',
+    return {'ok': True, 'version': '0.6.2', 'storage': 'sqlite',
             'providers': len(ai.PROVIDERS), 'counts': counts,
             'dingtalk': {'configured': dingtalk.public_config()['configured'],
                          'enabled': dingtalk.public_config()['enabled']},
