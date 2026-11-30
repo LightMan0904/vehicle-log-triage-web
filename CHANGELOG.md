@@ -1,5 +1,15 @@
 # 变更记录
 
+## v0.7.1 — 2026-11-30
+
+**运维加固：启动参数 / 服务日志轮转 / 健康检查。**
+
+- `start.ps1` 支持参数：`-BindHost`、`-Port`、`-DataDir`、`-SkillDir`、`-Service`（服务模式把日志写入 `<DataDir>/logs/app.log`，>10MB 自动轮转为 `app.log.1`）
+- `start.sh` 支持环境变量 `TRIAGE_HOST/TRIAGE_PORT/TRIAGE_DATA_DIR/TRIAGE_PYTHON`，日志同样轮转
+- 新增 `check.ps1` / `check.sh` 健康检查脚本：读取 `/api/health`，健康退出码 0，不可达/异常非 0
+- 修正 Windows PowerShell 5.1 下服务模式的问题：uvicorn 的 stderr 被当成终止性错误导致启动脚本退出、日志为空；改为局部 `Continue` 并设置 `PYTHONUNBUFFERED=1`
+- 测试：新增 `tests/test_ops.ps1`（服务模式启动、11MB 日志轮转、健康检查 0/非 0）；README 增加「部署与日常运维」
+
 ## v0.7.0 — 2026-11-30
 
 **数据备份与恢复（管理员）。**

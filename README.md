@@ -4,7 +4,7 @@
 
 配套技能：[vehicle-log-triage](https://github.com/LightMan0904/vehicle-log-triage)（测试视角的日志分析方法、故障模式库与预处理脚本）。
 
-> 当前版本：**v0.7.0**（SQLite 轻量数据层 + 案件闭环 + RBAC/审计 + 钉钉（可选）+ 通知 + 知识库 + 统计 + 相似案件 + 关联/合并 + 附件下载/缺陷单 + 批量操作 + 备份恢复，已脱敏，不含任何真实项目/设备/密钥信息）。
+> 当前版本：**v0.7.1**（SQLite 轻量数据层 + 案件闭环 + RBAC/审计 + 钉钉（可选）+ 通知 + 知识库 + 统计 + 相似案件 + 关联/合并 + 附件下载/缺陷单 + 批量操作 + 备份恢复 + 运维脚本，已脱敏，不含任何真实项目/设备/密钥信息）。
 
 ## 为什么不是“给日志套一个聊天框”
 
@@ -125,6 +125,40 @@ AI 永远不读整份日志，也**不替开发下代码级根因**（结论上�
 - 恢复：上传备份 zip → 校验 zip 结构、db sha256、各表计数、`PRAGMA integrity_check` → 用 SQLite backup API 原地恢复，自动保留旧库为 `triage.db.bak-<时间>`，失败自动回滚；需要确认参数 `RESTORE`。
 - 备份自动保留最近 20 份、最多 7 天。
 
+## 部署与日常运维
+
+### 启动参数
+
+Windows：
+
+```powershell
+.\start.ps1 -BindHost 127.0.0.1 -Port 8765 -DataDir D:\triage-data -SkillDir C:\path\to\vehicle-log-triage
+# 服务模式：日志写 <DataDir>\logs\app.log（>10MB 自动轮转 app.log.1）
+.\start.ps1 -Port 8765 -DataDir D:\triage-data -Service
+```
+
+Linux/macOS：
+
+```bash
+TRIAGE_HOST=127.0.0.1 TRIAGE_PORT=8765 TRIAGE_DATA_DIR=./data TRIAGE_PYTHON=python3 ./start.sh
+```
+
+- `TRIAGE_PYTHON` 可指定解释器；`TRIAGE_SKILL_DIR` 指定 skill 目录。
+- 默认只监听 `127.0.0.1`。局域网访问用 `-BindHost 0.0.0.0`（或 `TRIAGE_HOST`），并配合防火墙；不要直接暴露公网，建议前面加反向代理 + HTTPS。
+
+### 健康检查
+
+```powershell
+.\check.ps1 -Port 8765          # 健康 exit 0
+./check.sh 127.0.0.1 8765       # 健康 exit 0
+```
+
+### 备份与升级
+
+1. 管理页「备份与恢复」下载数据库备份；同时把 `data/cases`（原始日志）备份到同一介质（备份 zip 不含日志）。
+2. 升级：停服务 → 更新代码 → `pip install -r requirements.txt` → 启动 → 用 `check.ps1` 确认版本与状态。
+3. 长期运行：可用 Windows 任务计划/nssm 以 `start.ps1 -Service` 方式启动，并定时执行健康检查。
+
 ## 数据与存储（轻量设计）
 
 ```
@@ -219,7 +253,10 @@ python tests/test_batch.py http://127.0.0.1:8774
 # 13) 备份/恢复测试（zip 校验/权限/恢复/篡改拒绝/旧库保留；同样要求全新数据目录）
 python tests/test_backup.py http://127.0.0.1:8775
 
-# 14) 清理测试数据
+# 14) Windows 运维脚本测试（服务模式启动 / 11MB 日志轮转 / 健康检查退出码）
+pwsh -NoProfile -File tests/test_ops.ps1 -Port 8777
+
+# 15) 清理测试数据
 rm -rf tests/_data
 ```
 
@@ -258,7 +295,7 @@ rm -rf tests/_data
 - 日志原件只在本机；只有“切片后的证据包”会发送给所选的模型厂商，公网 API 请先确认数据合规。
 - 每个账号的技能目录独立，可各自指向自己维护的 skill。
 
-## 已知限制（v0.7.0）
+## 已知限制（v0.7.1）
 
 - 本地单机：没有找回密码/邮箱验证；管理员由第一个注册账号产生，后续可在「管理」页调整
 - 钉钉登录需要企业自建应用与可登记的回调地址；没有权限时直接跳过，不影响使用
@@ -270,6 +307,7 @@ rm -rf tests/_data
 
 ## 版本
 
+- v0.7.1 — 运维加固：启动参数/日志轮转/健康检查（2026-11-30）
 - v0.7.0 — 数据备份与恢复（2026-11-30）
 - v0.6.2 — 批量操作 + 案件 ID 冲突修复（2026-11-30）
 - v0.6.1 — 附件下载 + 缺陷单 CSV 导出（2026-11-30）

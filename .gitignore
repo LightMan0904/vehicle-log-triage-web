@@ -2,6 +2,7 @@
 data/
 cases/
 tests/_data/
+tests/_ops_data/
 __pycache__/
 *.pyc
 *.pyo

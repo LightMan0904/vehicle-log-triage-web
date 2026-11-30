@@ -1,15 +1,45 @@
+param(
+    [string]$BindHost = '127.0.0.1',
+    [int]$Port = 8765,
+    [string]$DataDir = '',
+    [string]$SkillDir = '',
+    [switch]$Service
+)
 $ErrorActionPreference = 'Stop'
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
 Set-Location $here
 
-# 可选：用环境变量指定 Python 和 skill 目录
-$py = $env:TRIAGE_PYTHON
-if (-not $py) { $py = (Get-Command python -ErrorAction SilentlyContinue).Source }
-if (-not $py) { $py = 'python' }
-if (-not $env:TRIAGE_SKILL_DIR) {
-    Write-Host "提示：未设置 TRIAGE_SKILL_DIR，登录后到「设置」里填写 skill 目录（含 scripts/）。"
-}
-
+if ($SkillDir) { $env:TRIAGE_SKILL_DIR = $SkillDir }
+if (-not $DataDir) { $DataDir = Join-Path $here 'data' }
+$env:TRIAGE_DATA_DIR = $DataDir
 $env:PYTHONIOENCODING = 'utf-8'
-Write-Host "启动 http://127.0.0.1:8765"
-& $py -m uvicorn app:app --host 127.0.0.1 --port 8765
+$env:PYTHONUNBUFFERED = '1'
+
+$py = $env:TRIAGE_PYTHON
+if (-not $py) {
+    $cmd = Get-Command python -ErrorAction SilentlyContinue
+    if ($cmd) { $py = $cmd.Source }
+}
+if (-not $py) { $py = 'python' }
+
+if ($Service) {
+    $logDir = Join-Path $DataDir 'logs'
+    New-Item -ItemType Directory -Force -Path $logDir | Out-Null
+    $log = Join-Path $logDir 'app.log'
+    if ((Test-Path $log) -and ((Get-Item $log).Length -gt 10MB)) {
+        Move-Item $log "$log.1" -Force
+    }
+    Write-Host ("Triage console: http://{0}:{1}  (log: {2})" -f $BindHost, $Port, $log)
+    # Windows PowerShell 5.1 treats native stderr as an error record; keep it non-terminating
+    # so uvicorn's INFO lines are redirected to the log instead of aborting the script.
+    $oldPref = $ErrorActionPreference
+    try {
+        $ErrorActionPreference = 'Continue'
+        & $py -m uvicorn app:app --host $BindHost --port $Port *>> $log
+    } finally {
+        $ErrorActionPreference = $oldPref
+    }
+} else {
+    Write-Host ("Triage console: http://{0}:{1}" -f $BindHost, $Port)
+    & $py -m uvicorn app:app --host $BindHost --port $Port
+}
