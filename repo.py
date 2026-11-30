@@ -95,6 +95,17 @@ def init():
             username TEXT NOT NULL,
             PRIMARY KEY (project, username)
         );
+        CREATE TABLE IF NOT EXISTS notifications (
+            id         INTEGER PRIMARY KEY AUTOINCREMENT,
+            username   TEXT NOT NULL,
+            type       TEXT,
+            title      TEXT,
+            body       TEXT,
+            case_id    TEXT,
+            read       INTEGER DEFAULT 0,
+            created_at TEXT
+        );
+        CREATE INDEX IF NOT EXISTS idx_notif_user ON notifications(username, read, id);
         ''')
 
 
@@ -260,6 +271,43 @@ def project_case_counts():
     with _conn() as con:
         return {r[0]: r[1] for r in con.execute(
             "SELECT project, COUNT(*) FROM cases WHERE project IS NOT NULL AND project!='' GROUP BY project")}
+
+
+# ---------------- notifications ----------------
+def add_notification(username, type_, title, body=None, case_id=None):
+    with _lock, _conn() as con:
+        cur = con.execute(
+            'INSERT INTO notifications(username, type, title, body, case_id, read, created_at) '
+            'VALUES(?, ?, ?, ?, ?, 0, ?)',
+            (username, type_, title, body, case_id, _now()))
+        return cur.lastrowid
+
+
+def list_notifications(username, unread_only=False, limit=50):
+    sql = 'SELECT * FROM notifications WHERE username=?'
+    args = [username]
+    if unread_only:
+        sql += ' AND read=0'
+    sql += ' ORDER BY id DESC LIMIT ?'
+    args.append(max(1, min(200, int(limit))))
+    with _conn() as con:
+        return [dict(r) for r in con.execute(sql, args)]
+
+
+def unread_count(username):
+    with _conn() as con:
+        return con.execute('SELECT COUNT(*) FROM notifications WHERE username=? AND read=0',
+                           (username,)).fetchone()[0]
+
+
+def mark_notifications_read(username, ids=None):
+    with _lock, _conn() as con:
+        if ids:
+            marks = ','.join('?' * len(ids))
+            con.execute('UPDATE notifications SET read=1 WHERE username=? AND id IN (%s)' % marks,
+                        [username] + list(ids))
+        else:
+            con.execute('UPDATE notifications SET read=1 WHERE username=?', (username,))
 
 
 # ---------------- analyses ----------------

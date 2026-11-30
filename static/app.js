@@ -50,8 +50,23 @@ window.addEventListener('hashchange', () => { if (me) route(); });
 window.addEventListener('load', boot);
 
 async function boot() {
-  try { me = await api('/api/me'); renderUserBox(); await loadCatalog(); route(); }
-  catch (e) { renderLogin(); }
+  try {
+    me = await api('/api/me');
+    renderUserBox();
+    await loadCatalog();
+    route();
+    refreshNotifyBadge();
+    setInterval(refreshNotifyBadge, 60000);
+  } catch (e) { renderLogin(); }
+}
+
+async function refreshNotifyBadge() {
+  if (!me) return;
+  try {
+    const d = await api('/api/notifications?unread=1&limit=1');
+    const a = document.getElementById('nav-notify');
+    if (a) a.textContent = '通知' + (d.unread ? ' (' + d.unread + ')' : '');
+  } catch (e) { /* ignore */ }
 }
 async function loadCatalog() {
   try {
@@ -130,12 +145,46 @@ function renderLogin(register) {
 /* ---------------- router ---------------- */
 function route() {
   stopPoll();
+  refreshNotifyBadge();
   const h = location.hash.replace(/^#\/?/, '');
   if (h.startsWith('case/')) return renderCase(decodeURIComponent(h.slice(5)));
   if (h === 'new') return renderNew();
   if (h === 'settings') return renderSettings();
   if (h === 'admin') return renderAdmin();
+  if (h === 'notifications') return renderNotifications();
   return renderCases();
+}
+
+/* ---------------- notifications ---------------- */
+async function renderNotifications() {
+  app.innerHTML = '<div class="card"><div class="spinner"></div>加载中…</div>';
+  let d;
+  try { d = await api('/api/notifications?limit=100'); }
+  catch (e) { app.innerHTML = '<div class="notice err">加载失败：' + esc(e.message) + '</div>'; return; }
+  const rows = d.items.map(n => `
+    <div class="filerow" style="align-items:flex-start">
+      <div style="min-width:150px" class="muted">${esc(n.created_at || '')}</div>
+      <div class="grow" style="${n.read ? 'opacity:.6' : ''}">
+        <b>${esc(n.title)}</b>${n.read ? '' : ' <span class="tag warn">未读</span>'}
+        ${n.body ? '<div class="muted">' + esc(n.body) + '</div>' : ''}
+      </div>
+      <div>${n.case_id ? '<button class="mini" data-open="' + esc(n.case_id) + '">打开案件</button>' : ''}</div>
+    </div>`).join('') || '<div class="muted">暂无通知</div>';
+  app.innerHTML = `
+  <div class="card">
+    <div class="row"><h2 style="margin:0">通知</h2><span class="muted">未读 ${d.unread} 条</span><span class="grow"></span>
+      <button id="btn-read-all" ${d.unread ? '' : 'disabled'}>全部标为已读</button>
+      <button onclick="location.hash='#/'">返回案件</button></div>
+    <div style="margin-top:12px">${rows}</div>
+  </div>
+  <div class="card muted">通知来源：案件被指派、AI 分析完成/失败/超时。管理员可在「管理」页配置钉钉群机器人 Webhook，把通知同步到钉钉群。</div>`;
+  document.getElementById('btn-read-all').onclick = async () => {
+    try { await api('/api/notifications/read', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' }); toast('已全部标为已读'); refreshNotifyBadge(); renderNotifications(); }
+    catch (e) { toast(e.message); }
+  };
+  app.querySelectorAll('[data-open]').forEach(b => b.onclick = async () => {
+    location.hash = '#/case/' + encodeURIComponent(b.dataset.open);
+  });
 }
 
 /* ---------------- cases list ---------------- */
@@ -781,11 +830,11 @@ async function renderAdmin() {
     return;
   }
   app.innerHTML = '<div class="card"><div class="spinner"></div>加载中…</div>';
-  let users, projects, audit, dd;
+  let users, projects, audit, dd, ng;
   try {
-    [users, projects, audit, dd] = await Promise.all([
+    [users, projects, audit, dd, ng] = await Promise.all([
       api('/api/admin/users'), api('/api/admin/projects'), api('/api/admin/audit?limit=100'),
-      api('/api/admin/dingtalk'),
+      api('/api/admin/dingtalk'), api('/api/admin/notify'),
     ]);
   } catch (e) {
     app.innerHTML = '<div class="notice err">加载失败：' + esc(e.message) + '</div>';
@@ -828,6 +877,16 @@ async function renderAdmin() {
     </div>
     <div class="row"><button class="primary" id="btn-dd-save">保存钉钉配置</button><span class="muted" id="dd-msg"></span></div>
     <div class="muted" style="margin-top:8px">说明：在钉钉开放平台创建「企业内部应用」，把回调地址登记到应用里（默认 <code>/api/auth/dingtalk/callback</code>）；首次钉钉登录会自动建号（tester）。</div>
+  </div>
+  <div class="card">
+    <h2>钉钉群机器人通知（可选）</h2>
+    <div class="notice ${ng.enabled ? 'ok' : ''}">${ng.enabled ? '已启用' : '未启用'}；${ng.has_url ? 'Webhook 已配置（' + esc(ng.url_masked) + '）' : '未配置 Webhook'}。未配置时仅站内通知。</div>
+    <div class="grid2">
+      <label class="field"><span>Webhook 地址（留空表示不修改）</span><input id="ng-url" placeholder="${ng.has_url ? '已保存，留空不修改' : 'https://oapi.dingtalk.com/robot/send?access_token=...'}"></label>
+      <label class="field"><span>加签 Secret（机器人用加签时填，留空不修改）</span><input id="ng-secret" type="password" placeholder="${ng.has_secret ? '已保存' : 'SEC...'}"></label>
+      <label class="field"><span>启用</span><label><input type="checkbox" id="ng-enabled" ${ng.enabled ? 'checked' : ''}> 分析完成/失败、案件被指派时推送</label></label>
+    </div>
+    <div class="row"><button class="primary" id="btn-ng-save">保存</button><button id="btn-ng-test">发送测试消息</button><span class="muted" id="ng-msg"></span></div>
   </div>
   <div class="card">
     <h2>用户与角色</h2>
@@ -899,6 +958,28 @@ async function renderAdmin() {
       toast('钉钉配置已保存');
       renderAdmin();
     } catch (e) { toast('保存失败：' + e.message); }
+  };
+  document.getElementById('btn-ng-save').onclick = async () => {
+    const body = { enabled: document.getElementById('ng-enabled').checked };
+    const url = document.getElementById('ng-url').value.trim();
+    const secret = document.getElementById('ng-secret').value.trim();
+    if (url) body.webhook_url = url;
+    if (secret) body.secret = secret;
+    try {
+      await api('/api/admin/notify', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+      });
+      toast('通知配置已保存');
+      renderAdmin();
+    } catch (e) { toast('保存失败：' + e.message); }
+  };
+  document.getElementById('btn-ng-test').onclick = async () => {
+    const msg = document.getElementById('ng-msg');
+    msg.textContent = '发送中…';
+    try {
+      const r = await api('/api/admin/notify/test', { method: 'POST' });
+      msg.textContent = r.ok ? '已发送：' + (r.detail || 'ok') : ('失败：' + (r.detail || ''));
+    } catch (e) { msg.textContent = '失败：' + e.message; }
   };
   document.getElementById('btn-audit').onclick = async () => {
     const actor = document.getElementById('a-actor').value.trim();

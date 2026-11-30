@@ -23,6 +23,7 @@ from fastapi.staticfiles import StaticFiles
 
 import ai
 import dingtalk
+import notify
 import pipeline
 import repo
 
@@ -177,6 +178,24 @@ def audit(request, actor, action, target_type=None, target_id=None, detail=None)
                        ip=(request.client.host if request.client else None))
     except Exception:
         pass
+
+
+def push_user_notification(username, type_, title, body='', case_id=None):
+    """In-app notification + optional DingTalk webhook (never raises)."""
+    if not username:
+        return
+    try:
+        repo.add_notification(username, type_, title, body, case_id)
+    except Exception:
+        pass
+    try:
+        notify.send_async('[车载日志问题定位] %s%s' % (title, ('\n' + body) if body else ''))
+    except Exception:
+        pass
+
+
+def case_recipients(case):
+    return [u for u in {case.get('owner'), case.get('assignee')} if u]
 
 
 def set_session(response, username):
@@ -561,6 +580,26 @@ def users_list(request: Request):
             if not v.get('disabled')]
 
 
+# ---------------- notifications (per user) ----------------
+@app.get('/api/notifications')
+def notifications(request: Request, unread: int = 0, limit: int = 50):
+    username = require_user(request)
+    return {'items': repo.list_notifications(username, unread_only=bool(unread), limit=limit),
+            'unread': repo.unread_count(username)}
+
+
+@app.post('/api/notifications/read')
+async def notifications_read(request: Request):
+    username = require_user(request)
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    ids = body.get('ids') if isinstance(body, dict) else None
+    repo.mark_notifications_read(username, ids)
+    return {'ok': True, 'unread': repo.unread_count(username)}
+
+
 # ---------------- admin: users / projects / audit ----------------
 def _require_admin(request):
     username = require_user(request)
@@ -666,6 +705,42 @@ async def admin_set_dingtalk(request: Request):
     audit(request, actor, 'admin_dingtalk_config', 'config', 'dingtalk',
           {'enabled': cfg['enabled'], 'app_key': cfg['app_key'][:8]})
     return {'ok': True, **dingtalk.public_config(cfg)}
+
+
+# ---------------- admin: webhook notifications ----------------
+@app.get('/api/admin/notify')
+def admin_get_notify(request: Request):
+    _require_admin(request)
+    return notify.public_config()
+
+
+@app.post('/api/admin/notify')
+async def admin_set_notify(request: Request):
+    actor = _require_admin(request)
+    body = await request.json()
+    cfg = notify.get_config()
+    if 'webhook_url' in body and body['webhook_url'] is not None:
+        cfg['webhook_url'] = str(body['webhook_url']).strip()
+    if body.get('secret'):
+        cfg['secret'] = str(body['secret']).strip()
+    if body.get('clear_secret'):
+        cfg['secret'] = ''
+    if 'enabled' in body:
+        cfg['enabled'] = bool(body['enabled'])
+    notify.save_config(cfg)
+    audit(request, actor, 'admin_notify_config', 'config', 'notify',
+          {'enabled': cfg['enabled'], 'has_url': bool(cfg['webhook_url'])})
+    return {'ok': True, **notify.public_config(cfg)}
+
+
+@app.post('/api/admin/notify/test')
+def admin_test_notify(request: Request):
+    _require_admin(request)
+    cfg = notify.get_config()
+    if not cfg.get('webhook_url'):
+        raise HTTPException(400, '未配置 Webhook 地址')
+    ok, detail = notify.send(dict(cfg, enabled=True), '【车载日志问题定位】测试消息')
+    return {'ok': ok, 'detail': detail}
 
 
 # ---------------- case query helpers ----------------
@@ -931,6 +1006,9 @@ async def assign_case(cid: str, request: Request):
         add_event(c, username, 'assign', assignee=target, previous=old)
     result = mutate_case(cid, fn)
     audit(request, username, 'case_assign', 'case', cid, {'assignee': target})
+    if target != username:
+        push_user_notification(target, 'assign', '你被指派了案件：%s' % (result.get('title') or cid),
+                               '来自 %s' % username, cid)
     return result
 
 
@@ -1177,8 +1255,11 @@ def _watchdog(cid, aid, started):
                     c2['status'] = 'error'
                     c2['error'] = msg
                 add_event(c2, 'system', 'analyze_timeout', analysis_id=aid)
-            mutate_case(cid, fn)
+            updated = mutate_case(cid, fn)
             update_analysis(cid, aid, status='error', finished_at=now_str(), error=msg)
+            for u in case_recipients(updated):
+                push_user_notification(u, 'analysis_error', '分析超时：%s' % (updated.get('title') or cid),
+                                       msg, cid)
             return
 
 
@@ -1217,7 +1298,12 @@ def _analyze_worker(cid, settings, aid, started):
             c2.setdefault('analysis_ids', []).append(aid)
             add_event(c2, 'system', 'analyze_done', analysis_id=aid,
                       tokens=usage.get('prompt_tokens', 0) + usage.get('completion_tokens', 0))
-        mutate_case(cid, fn)
+        updated = mutate_case(cid, fn)
+        for u in case_recipients(updated):
+            push_user_notification(u, 'analysis', '分析完成：%s' % (updated.get('title') or cid),
+                                   '模式 %s · %s tokens' % (updated.get('output_mode'),
+                                                           (usage.get('prompt_tokens', 0) + usage.get('completion_tokens', 0))),
+                                   cid)
     except Exception as e:
         update_analysis(cid, aid, status='error', finished_at=now_str(), error=str(e)[:500])
         try:
@@ -1229,7 +1315,10 @@ def _analyze_worker(cid, settings, aid, started):
                         c2['status'] = 'error'
                         c2['error'] = str(e)
                     add_event(c2, 'system', 'analyze_error', analysis_id=aid, error=str(e)[:200])
-                mutate_case(cid, fn)
+                updated = mutate_case(cid, fn)
+                for u in case_recipients(updated):
+                    push_user_notification(u, 'analysis_error', '分析失败：%s' % (updated.get('title') or cid),
+                                           str(e)[:200], cid)
         except HTTPException:
             pass
 
@@ -1438,10 +1527,11 @@ def health():
         counts = repo.counts()
     except Exception:
         counts = {}
-    return {'ok': True, 'version': '0.4.0', 'storage': 'sqlite',
+    return {'ok': True, 'version': '0.4.1', 'storage': 'sqlite',
             'providers': len(ai.PROVIDERS), 'counts': counts,
             'dingtalk': {'configured': dingtalk.public_config()['configured'],
-                         'enabled': dingtalk.public_config()['enabled']}}
+                         'enabled': dingtalk.public_config()['enabled']},
+            'notify': {'enabled': notify.public_config()['enabled']}}
 
 
 if __name__ == '__main__':
