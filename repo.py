@@ -106,6 +106,17 @@ def init():
             created_at TEXT
         );
         CREATE INDEX IF NOT EXISTS idx_notif_user ON notifications(username, read, id);
+        CREATE TABLE IF NOT EXISTS knowledge_docs (
+            id         INTEGER PRIMARY KEY AUTOINCREMENT,
+            project    TEXT,
+            title      TEXT NOT NULL,
+            doc_type   TEXT,
+            content    TEXT,
+            created_by TEXT,
+            created_at TEXT,
+            updated_at TEXT
+        );
+        CREATE INDEX IF NOT EXISTS idx_knowledge_project ON knowledge_docs(project);
         ''')
 
 
@@ -212,6 +223,7 @@ def counts():
             'analyses': con.execute('SELECT COUNT(*) FROM analyses').fetchone()[0],
             'sessions': con.execute('SELECT COUNT(*) FROM sessions').fetchone()[0],
             'audit': con.execute('SELECT COUNT(*) FROM audit_logs').fetchone()[0],
+            'knowledge': con.execute('SELECT COUNT(*) FROM knowledge_docs').fetchone()[0],
         }
 
 
@@ -308,6 +320,48 @@ def mark_notifications_read(username, ids=None):
                         [username] + list(ids))
         else:
             con.execute('UPDATE notifications SET read=1 WHERE username=?', (username,))
+
+
+# ---------------- knowledge docs ----------------
+def add_doc(project, title, doc_type, content, created_by):
+    with _lock, _conn() as con:
+        cur = con.execute(
+            'INSERT INTO knowledge_docs(project, title, doc_type, content, created_by, created_at, updated_at) '
+            'VALUES(?, ?, ?, ?, ?, ?, ?)',
+            (project or '', title, doc_type or 'other', content, created_by, _now(), _now()))
+        return cur.lastrowid
+
+
+def list_docs(project=None):
+    with _conn() as con:
+        if project:
+            rows = con.execute(
+                "SELECT * FROM knowledge_docs WHERE project=? OR project='' ORDER BY id DESC",
+                (project,)).fetchall()
+        else:
+            rows = con.execute('SELECT * FROM knowledge_docs ORDER BY id DESC').fetchall()
+        return [dict(r) for r in rows]
+
+
+def get_doc(doc_id):
+    with _conn() as con:
+        row = con.execute('SELECT * FROM knowledge_docs WHERE id=?', (doc_id,)).fetchone()
+        return dict(row) if row else None
+
+
+def update_doc(doc_id, **fields):
+    allowed = {k: v for k, v in fields.items() if k in ('project', 'title', 'doc_type', 'content')}
+    if not allowed:
+        return
+    sets = ', '.join('%s=?' % k for k in allowed)
+    with _lock, _conn() as con:
+        con.execute('UPDATE knowledge_docs SET %s, updated_at=? WHERE id=?' % sets,
+                    list(allowed.values()) + [_now(), doc_id])
+
+
+def delete_doc(doc_id):
+    with _lock, _conn() as con:
+        con.execute('DELETE FROM knowledge_docs WHERE id=?', (doc_id,))
 
 
 # ---------------- analyses ----------------

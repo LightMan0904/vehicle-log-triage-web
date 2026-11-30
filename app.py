@@ -23,6 +23,7 @@ from fastapi.staticfiles import StaticFiles
 
 import ai
 import dingtalk
+import knowledge
 import notify
 import pipeline
 import repo
@@ -325,7 +326,9 @@ def list_analyses(cid):
             'model': rec.get('model'), 'status': rec.get('status'), 'created_by': rec.get('created_by'),
             'started_at': rec.get('started_at'), 'finished_at': rec.get('finished_at'),
             'duration_ms': rec.get('duration_ms'), 'usage': rec.get('usage'),
-            'error': rec.get('error'), 'summary': ((rec.get('result') or {}).get('boundary') or {}).get('conclusion')
+            'error': rec.get('error'),
+            'knowledge_docs': rec.get('knowledge_docs') or [],
+            'summary': ((rec.get('result') or {}).get('boundary') or {}).get('conclusion')
             or (rec.get('result') or {}).get('summary'),
         })
     out.sort(key=lambda x: x.get('started_at') or '', reverse=True)
@@ -598,6 +601,88 @@ async def notifications_read(request: Request):
     ids = body.get('ids') if isinstance(body, dict) else None
     repo.mark_notifications_read(username, ids)
     return {'ok': True, 'unread': repo.unread_count(username)}
+
+
+# ---------------- knowledge base ----------------
+@app.get('/api/knowledge')
+def knowledge_list(request: Request, project: str = ''):
+    require_user(request)
+    docs = repo.list_docs(project or None)
+    return {'items': [knowledge.brief(d) for d in docs], 'doc_types': knowledge.DOC_TYPES}
+
+
+@app.get('/api/knowledge/{kid}')
+def knowledge_get(kid: int, request: Request):
+    require_user(request)
+    doc = repo.get_doc(kid)
+    if not doc:
+        raise HTTPException(404, '文档不存在')
+    return doc
+
+
+@app.post('/api/knowledge')
+async def knowledge_create(request: Request):
+    actor = require_user(request)
+    if not is_admin(actor):
+        raise HTTPException(403, '需要管理员权限')
+    body = await request.json()
+    title = (body.get('title') or '').strip()
+    content = body.get('content') or ''
+    if not title:
+        raise HTTPException(400, '标题不能为空')
+    if not content.strip():
+        raise HTTPException(400, '内容不能为空')
+    if len(content) > knowledge.MAX_CONTENT:
+        raise HTTPException(400, '内容超过 %d 字符' % knowledge.MAX_CONTENT)
+    doc_type = body.get('doc_type') if body.get('doc_type') in knowledge.TYPE_LABELS else 'other'
+    project = (body.get('project') or '').strip()
+    kid = repo.add_doc(project, title[:knowledge.MAX_TITLE], doc_type, content, actor)
+    audit(request, actor, 'knowledge_create', 'knowledge', str(kid),
+          {'title': title[:60], 'project': project, 'size': len(content)})
+    return {'ok': True, 'id': kid}
+
+
+@app.patch('/api/knowledge/{kid}')
+async def knowledge_update(kid: int, request: Request):
+    actor = require_user(request)
+    if not is_admin(actor):
+        raise HTTPException(403, '需要管理员权限')
+    if not repo.get_doc(kid):
+        raise HTTPException(404, '文档不存在')
+    body = await request.json()
+    fields = {}
+    for k in ('project', 'title', 'doc_type', 'content'):
+        if k in body and body[k] is not None:
+            fields[k] = str(body[k])
+    if 'content' in fields and len(fields['content']) > knowledge.MAX_CONTENT:
+        raise HTTPException(400, '内容超过 %d 字符' % knowledge.MAX_CONTENT)
+    if 'title' in fields:
+        fields['title'] = fields['title'][:knowledge.MAX_TITLE]
+    if 'doc_type' in fields and fields['doc_type'] not in knowledge.TYPE_LABELS:
+        fields['doc_type'] = 'other'
+    repo.update_doc(kid, **fields)
+    audit(request, actor, 'knowledge_update', 'knowledge', str(kid), {'fields': list(fields)})
+    return {'ok': True}
+
+
+@app.delete('/api/knowledge/{kid}')
+def knowledge_delete(kid: int, request: Request):
+    actor = require_user(request)
+    if not is_admin(actor):
+        raise HTTPException(403, '需要管理员权限')
+    if not repo.get_doc(kid):
+        raise HTTPException(404, '文档不存在')
+    repo.delete_doc(kid)
+    audit(request, actor, 'knowledge_delete', 'knowledge', str(kid))
+    return {'ok': True}
+
+
+@app.post('/api/knowledge/search')
+async def knowledge_search(request: Request):
+    require_user(request)
+    body = await request.json()
+    return {'items': knowledge.search(body.get('project') or '', body.get('q') or '',
+                                      int(body.get('limit') or 5))}
 
 
 # ---------------- admin: users / projects / audit ----------------
@@ -1263,14 +1348,14 @@ def _watchdog(cid, aid, started):
             return
 
 
-def _analyze_worker(cid, settings, aid, started):
+def _analyze_worker(cid, settings, aid, started, knowledge_text=''):
     try:
         case = load_case(cid)
         if settings.get('mock'):
             ev = open(os.path.join(case_dir(cid), 'txt', 'evidence.txt'), encoding='utf-8', errors='replace').read()
             result, usage = pipeline.mock_result(case, ev, case_dir(cid)), {'prompt_tokens': 0, 'completion_tokens': 0}
         else:
-            result, usage, _ = pipeline.analyze(case, settings, case_dir(cid))
+            result, usage, _ = pipeline.analyze(case, settings, case_dir(cid), knowledge_text=knowledge_text)
         c = load_case(cid)
         if c.get('deleted_at'):
             update_analysis(cid, aid, status='cancelled', finished_at=now_str(), error='案件已删除')
@@ -1347,12 +1432,18 @@ async def analyze(cid: str, request: Request):
     lifecycle = case['status'] in MANUAL_TARGETS
     started = time.time()
     aid = datetime.now().strftime('%Y%m%d-%H%M%S') + '-' + secrets.token_hex(2)
+    knowledge_text, used_docs = '', []
+    try:
+        knowledge_text, used_docs = knowledge.retrieve(case)
+    except Exception:
+        pass
     save_analysis(cid, {
         'id': aid, 'case_id': cid, 'mode': case.get('output_mode') or 'lite',
         'provider': settings.get('provider'), 'model': settings.get('model'),
         'status': 'running', 'created_by': username, 'started_at': now_str(),
         'finished_at': None, 'duration_ms': None, 'usage': None, 'error': None,
         'result': None, 'case_version': case.get('version'),
+        'knowledge_docs': used_docs,
     })
 
     def fn(c):
@@ -1363,11 +1454,11 @@ async def analyze(cid: str, request: Request):
             c['error'] = None
         add_event(c, username, 'analyze_start', mode=c['output_mode'], analysis_id=aid)
     mutate_case(cid, fn)
-    threading.Thread(target=_analyze_worker, args=(cid, dict(settings), aid, started), daemon=True).start()
+    threading.Thread(target=_analyze_worker, args=(cid, dict(settings), aid, started, knowledge_text), daemon=True).start()
     threading.Thread(target=_watchdog, args=(cid, aid, started), daemon=True).start()
     audit(request, username, 'case_analyze', 'case', cid,
           {'mode': case.get('output_mode'), 'analysis_id': aid, 'provider': settings.get('provider'),
-           'model': settings.get('model')})
+           'model': settings.get('model'), 'knowledge_docs': [d['id'] for d in used_docs]})
     return {'ok': True, 'status': 'analyzing', 'analysis_id': aid, 'lifecycle': lifecycle}
 
 
@@ -1527,11 +1618,12 @@ def health():
         counts = repo.counts()
     except Exception:
         counts = {}
-    return {'ok': True, 'version': '0.4.1', 'storage': 'sqlite',
+    return {'ok': True, 'version': '0.5.0', 'storage': 'sqlite',
             'providers': len(ai.PROVIDERS), 'counts': counts,
             'dingtalk': {'configured': dingtalk.public_config()['configured'],
                          'enabled': dingtalk.public_config()['enabled']},
-            'notify': {'enabled': notify.public_config()['enabled']}}
+            'notify': {'enabled': notify.public_config()['enabled']},
+            'knowledge': counts.get('knowledge', 0)}
 
 
 if __name__ == '__main__':

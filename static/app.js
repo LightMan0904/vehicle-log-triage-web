@@ -152,6 +152,7 @@ function route() {
   if (h === 'settings') return renderSettings();
   if (h === 'admin') return renderAdmin();
   if (h === 'notifications') return renderNotifications();
+  if (h === 'knowledge') return renderKnowledge();
   return renderCases();
 }
 
@@ -185,6 +186,124 @@ async function renderNotifications() {
   app.querySelectorAll('[data-open]').forEach(b => b.onclick = async () => {
     location.hash = '#/case/' + encodeURIComponent(b.dataset.open);
   });
+}
+
+/* ---------------- knowledge base ---------------- */
+let knowledgeFilter = '';
+
+async function renderKnowledge() {
+  app.innerHTML = '<div class="card"><div class="spinner"></div>加载中…</div>';
+  let data;
+  try {
+    data = await api('/api/knowledge' + (knowledgeFilter ? '?project=' + encodeURIComponent(knowledgeFilter) : ''));
+  } catch (e) {
+    app.innerHTML = '<div class="notice err">加载失败：' + esc(e.message) + '</div>';
+    return;
+  }
+  const rows = data.items.map(d =>
+    '<tr><td>' + esc(d.title) + (d.project ? '' : ' <span class="tag">通用</span>') + '</td>'
+    + '<td>' + esc(d.project || '-') + '</td>'
+    + '<td>' + esc(d.doc_type_label) + '</td>'
+    + '<td class="muted">' + d.size + ' 字符 · ' + esc(d.updated_at || '') + '</td>'
+    + '<td><button class="mini" data-view="' + d.id + '">查看</button>'
+    + (me.is_admin ? ' <button class="mini danger" data-del="' + d.id + '">删除</button>' : '') + '</td></tr>').join('')
+    || '<tr><td colspan="5" class="muted">暂无文档</td></tr>';
+  const typeOpts = data.doc_types.map(t => '<option value="' + t.id + '">' + esc(t.label) + '</option>').join('');
+  const addForm = me.is_admin ? `
+    <div class="card">
+      <h2>添加文档（管理员）</h2>
+      <div class="grid2">
+        <label class="field"><span>标题</span><input id="k-title" maxlength="120"></label>
+        <label class="field"><span>项目（留空=通用）</span><input id="k-project" placeholder="如：项目A"></label>
+        <label class="field"><span>类型</span><select id="k-type">${typeOpts}</select></label>
+        <label class="field"><span>从文件载入（.md / .txt）</span><input type="file" id="k-file" accept=".md,.txt,.markdown"></label>
+      </div>
+      <label class="field"><span>内容</span><textarea id="k-content" style="min-height:180px" placeholder="粘贴状态机/协议字段/项目档案…"></textarea></label>
+      <div class="row"><button class="primary" id="btn-k-add">保存文档</button><span class="muted" id="k-msg"></span></div>
+    </div>` : '';
+
+  app.innerHTML = `
+  <div class="card">
+    <div class="row"><h2 style="margin:0">知识库</h2><span class="grow"></span>
+      <input id="k-filter" placeholder="按项目筛选" value="${esc(knowledgeFilter)}" style="width:160px">
+      <button id="btn-k-filter">筛选</button></div>
+    <div class="muted" style="margin:8px 0">AI 分析时会按案件的「项目 + 标题 + 现象 + 模块」自动检索相关文档片段，作为“依据”注入证据包。留空项目 = 通用文档。</div>
+    <table><thead><tr><th>标题</th><th>项目</th><th>类型</th><th>更新</th><th></th></tr></thead><tbody>${rows}</tbody></table>
+    <div id="k-view" style="margin-top:12px"></div>
+  </div>
+  <div class="card">
+    <h2>检索预览</h2>
+    <div class="row"><input id="k-q" placeholder="输入关键词，如 0x55 GBK 解析" style="flex:1"><button id="btn-k-search">检索</button></div>
+    <div id="k-results" style="margin-top:10px"></div>
+  </div>
+  ${addForm}`;
+
+  document.getElementById('btn-k-filter').onclick = () => {
+    knowledgeFilter = document.getElementById('k-filter').value.trim();
+    renderKnowledge();
+  };
+  app.querySelectorAll('[data-view]').forEach(b => b.onclick = async () => {
+    try {
+      const d = await api('/api/knowledge/' + b.dataset.view);
+      document.getElementById('k-view').innerHTML =
+        '<h3>' + esc(d.title) + '</h3><div class="muted">' + esc(d.project || '通用') + ' · '
+        + esc(d.doc_type || '') + ' · ' + esc(d.updated_at || '') + '</div>'
+        + '<pre class="evidence" style="white-space:pre-wrap">' + esc(d.content || '') + '</pre>';
+    } catch (e) { toast(e.message); }
+  });
+  app.querySelectorAll('[data-del]').forEach(b => b.onclick = async () => {
+    if (!confirm('删除该文档？')) return;
+    try { await api('/api/knowledge/' + b.dataset.del, { method: 'DELETE' }); toast('已删除'); renderKnowledge(); }
+    catch (e) { toast(e.message); }
+  });
+  document.getElementById('btn-k-search').onclick = async () => {
+    const q = document.getElementById('k-q').value.trim();
+    if (!q) return;
+    const box = document.getElementById('k-results');
+    box.innerHTML = '<div class="spinner"></div>检索中…';
+    try {
+      const r = await api('/api/knowledge/search', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ project: knowledgeFilter, q, limit: 5 }),
+      });
+      box.innerHTML = r.items.length ? r.items.map(x =>
+        '<div class="comment"><b>' + esc(x.title) + '</b> <span class="muted">score ' + x.score + '</span>'
+        + '<p class="muted">' + esc(x.snippet) + '</p></div>').join('') : '<span class="muted">没有匹配的文档</span>';
+    } catch (e) { box.innerHTML = '<div class="notice err">' + esc(e.message) + '</div>'; }
+  };
+  const fileInput = document.getElementById('k-file');
+  if (fileInput) {
+    fileInput.onchange = () => {
+      const f = fileInput.files[0];
+      if (!f) return;
+      const reader = new FileReader();
+      reader.onload = () => {
+        document.getElementById('k-content').value = reader.result;
+        if (!document.getElementById('k-title').value) document.getElementById('k-title').value = f.name.replace(/\.(md|txt|markdown)$/i, '');
+      };
+      reader.readAsText(f);
+    };
+  }
+  const addBtn = document.getElementById('btn-k-add');
+  if (addBtn) addBtn.onclick = async () => {
+    const title = document.getElementById('k-title').value.trim();
+    const content = document.getElementById('k-content').value;
+    const msg = document.getElementById('k-msg');
+    if (!title || !content.trim()) { msg.textContent = '标题和内容不能为空'; return; }
+    msg.textContent = '保存中…';
+    try {
+      await api('/api/knowledge', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          title, content,
+          project: document.getElementById('k-project').value.trim(),
+          doc_type: document.getElementById('k-type').value,
+        }),
+      });
+      toast('已保存');
+      renderKnowledge();
+    } catch (e) { msg.textContent = e.message; }
+  };
 }
 
 /* ---------------- cases list ---------------- */
@@ -454,6 +573,10 @@ async function renderCase(id) {
   const events = (c.events || []).slice().reverse().slice(0, 30).map(x =>
     `<div class="event"><span class="muted">${esc(x.at)}</span> <b>${esc(x.actor)}</b> ${esc(EVENT_LABELS[x.type] || x.type)}${x.reason ? '：' + esc(x.reason) : ''}${x.file ? '：' + esc(x.file) : ''}${x.to ? ' → ' + esc(statusLabel(x.to)) : ''}</div>`).join('') || '<span class="muted">暂无动态</span>';
   const anaRows = analyses.map(a => `<tr><td>${esc(a.started_at || '-')}</td><td>${esc(modeLabel(a.mode))}</td><td>${esc((a.provider || '') + '/' + (a.model || ''))}</td><td>${a.status === 'done' ? '<span class="tag ok">完成</span>' : a.status === 'running' ? '<span class="tag brand">进行中</span>' : '<span class="tag err">' + esc(a.error || a.status) + '</span>'}</td><td class="muted">${esc((a.summary || '').slice(0, 60))}</td><td><button class="mini" data-ana="${esc(a.id)}">查看</button></td></tr>`).join('');
+  const knDocs = (analyses[0] && analyses[0].knowledge_docs) || [];
+  const knHtml = knDocs.length
+    ? knDocs.map(d => '<span class="tag">' + esc(d.title) + '</span>').join(' ')
+    : '<span class="muted">本案件暂未引用知识库文档（分析时会按项目/现象自动匹配；可在「知识库」添加项目文档）</span>';
 
   app.innerHTML = `
   <div class="card">
@@ -498,6 +621,7 @@ async function renderCase(id) {
   </div></div>
 
   <div class="card" id="result"><div class="spinner"></div></div>
+  <div class="card"><h2>知识库参考 <a class="muted" style="font-weight:400;font-size:12px" href="#/knowledge">去管理</a></h2>${knHtml}</div>
   <div class="card"><h2>历史分析</h2>${analyses.length ? '<table><thead><tr><th>时间</th><th>模式</th><th>模型</th><th>状态</th><th>结论</th><th></th></tr></thead><tbody>' + anaRows + '</tbody></table>' : '<span class="muted">暂无分析记录</span>'}</div>
   <div class="card"><h2>附件</h2>${files}</div>
   <div class="card"><h2>评论</h2><div id="comments">${comments}</div>

@@ -209,10 +209,16 @@ def build_evidence(case, case_dir, window=''):
     return ev, {'chars': len(ev)}
 
 
-def build_messages(case, evidence, mode):
+def build_messages(case, evidence, mode, knowledge_text=''):
     schema = dict(LITE_SCHEMA)
     if mode == 'full':
         schema.update(FULL_EXTRA)
+    knowledge_part = ''
+    if knowledge_text:
+        knowledge_part = (
+            '\n\n=== 依据文档（知识库，可能引用） ===\n%s\n'
+            '引用时请在结论中标注「依据：《文档标题》」；如果文档与日志矛盾，以日志证据为准。'
+            % knowledge_text)
     user = (
         '请分析下面的车载终端问题，按 JSON 输出。\n'
         '输出 JSON 字段：\n%s\n\n'
@@ -221,7 +227,7 @@ def build_messages(case, evidence, mode):
         '- 每条结论的 evidence 必须是证据原文片段或统计，不能编造；\n'
         '- 证据不足时明确写“证据不足”，并在 pending 里写缺什么；\n'
         '- handoff 用 5 句话：现象 / 已确认事实 / 已排除层 / 疑似机制 / 需要对方确认什么。\n\n'
-        '=== 证据 ===\n%s' % (json.dumps(schema, ensure_ascii=False, indent=2), evidence)
+        '=== 证据 ===\n%s%s' % (json.dumps(schema, ensure_ascii=False, indent=2), evidence, knowledge_part)
     )
     return [
         {'role': 'system', 'content': SKILL_RULES},
@@ -229,14 +235,14 @@ def build_messages(case, evidence, mode):
     ]
 
 
-def analyze(case, settings, case_dir):
+def analyze(case, settings, case_dir, knowledge_text=''):
     """Run one AI analysis. Returns (result_dict, usage, evidence_chars)."""
     ev_path = os.path.join(case_dir, 'txt', 'evidence.txt')
     if not os.path.exists(ev_path):
         raise RuntimeError('证据尚未生成，请先执行预处理。')
     evidence = open(ev_path, encoding='utf-8', errors='replace').read()
     mode = case.get('output_mode') or 'lite'
-    messages = build_messages(case, evidence, mode)
+    messages = build_messages(case, evidence, mode, knowledge_text)
     max_tokens = MAX_TOKENS_FULL if mode == 'full' else MAX_TOKENS_LITE
     content, usage = ai.chat(settings, messages, max_tokens=max_tokens, json_mode=True,
                              timeout=ANALYZE_TIMEOUT_SEC)
