@@ -158,6 +158,8 @@ function route() {
   if (h === 'notifications') return renderNotifications();
   if (h === 'knowledge') return renderKnowledge();
   if (h === 'stats') return renderStats();
+  if (h === 'projects') return renderProjects();
+  if (h.startsWith('projects/')) return renderProjectDetail(decodeURIComponent(h.slice(9)));
   return renderCases();
 }
 
@@ -1274,6 +1276,68 @@ async function renderStats() {
     statsDays = +document.getElementById('s-days').value;
     renderStats();
   };
+}
+
+/* ---------------- projects ---------------- */
+async function renderProjects() {
+  app.innerHTML = '<div class="card"><div class="spinner"></div>加载中…</div>';
+  let d;
+  try { d = await api('/api/projects'); }
+  catch (e) { app.innerHTML = '<div class="notice err">加载失败：' + esc(e.message) + '</div>'; return; }
+  const rows = d.items.map(p => '<tr><td><a href="#/projects/' + encodeURIComponent(p.name) + '">' + esc(p.name) + '</a></td>'
+    + '<td>' + p.case_count + '</td>'
+    + '<td><a class="tag brand" href="#/projects/' + encodeURIComponent(p.name) + '">进入</a></td></tr>').join('')
+    || '<tr><td colspan="3" class="muted">暂无项目案件</td></tr>';
+  app.innerHTML = `
+  <div class="card">
+    <div class="row"><h2 style="margin:0">项目</h2><span class="grow"></span><button onclick="location.hash='#/new'">新建案件</button></div>
+    <div class="muted" style="margin:8px 0">按项目聚合案件、知识库文档与成员；只统计你有权限查看的案件。</div>
+    <table><thead><tr><th>项目</th><th style="width:100px">案件数</th><th style="width:80px"></th></tr></thead><tbody>${rows}</tbody></table>
+  </div>`;
+}
+
+async function renderProjectDetail(name) {
+  app.innerHTML = '<div class="card"><div class="spinner"></div>加载中…</div>';
+  let d;
+  try { d = await api('/api/projects/' + encodeURIComponent(name) + '/overview'); }
+  catch (e) { app.innerHTML = '<div class="notice err">项目不存在或无权访问：' + esc(e.message) + '</div>'; return; }
+  const rows = (arr, labelKey) => (arr.length
+    ? arr.map(x => '<tr><td>' + esc(labelKey ? x[labelKey] : x.key) + '</td><td>' + x.count + '</td></tr>').join('')
+    : '<tr><td colspan="2" class="muted">暂无</td></tr>');
+  const recent = d.recent_cases.map(c => '<tr><td><a href="#/case/' + encodeURIComponent(c.id) + '">' + esc(c.title) + '</a></td>'
+    + '<td>' + statusTag(c.status) + '</td><td>' + esc(c.grade || '') + '</td><td>' + esc(c.module || '-') + '</td>'
+    + '<td class="muted">' + esc(c.updated_at || '') + '</td></tr>').join('')
+    || '<tr><td colspan="5" class="muted">暂无案件</td></tr>';
+  const docs = d.documents.map(x => '<span class="tag">' + esc(x.title) + '</span>').join(' ')
+    || '<span class="muted">暂无项目文档</span>';
+  const universal = d.universal_documents.map(x => '<span class="tag">' + esc(x.title) + '</span>').join(' ');
+  const members = d.members.map(m => '<span class="tag">' + esc(m) + '</span>').join(' ')
+    || '<span class="muted">暂无成员</span>';
+  app.innerHTML = `
+  <div class="card">
+    <div class="row"><h2 style="margin:0">项目：${esc(d.name)}</h2><span class="grow"></span>
+      <a class="tag brand" href="#/projects">返回项目列表</a></div>
+    <div class="kpi" style="margin-top:12px">
+      <div><span class="muted">案件数</span><b>${d.case_count}</b></div>
+      <div><span class="muted">未关闭</span><b>${d.open_count}</b></div>
+      <div><span class="muted">分析次数</span><b>${d.analyses_total}</b></div>
+      <div><span class="muted">tokens（入/出）</span><b>${d.tokens_in}/${d.tokens_out}</b></div>
+      <div><span class="muted">项目文档</span><b>${d.knowledge_docs}</b></div>
+      <div><span class="muted">成员</span><b>${d.members.length}</b></div>
+    </div>
+  </div>
+  <div class="grid2">
+    <div class="card"><h2>状态分布</h2><table><tbody>${rows(d.cases_by_status, 'label')}</tbody></table></div>
+    <div class="card"><h2>分级分布</h2><table><tbody>${rows(d.cases_by_grade)}</tbody></table></div>
+  </div>
+  <div class="grid2">
+    <div class="card"><h2>模块分布</h2><table><tbody>${rows(d.cases_by_module)}</tbody></table></div>
+    <div class="card"><h2>成员</h2>${members}</div>
+  </div>
+  <div class="card"><h2>最近案件</h2>
+    <table><thead><tr><th>标题</th><th>状态</th><th>分级</th><th>模块</th><th>更新</th></tr></thead><tbody>${recent}</tbody></table>
+  </div>
+  <div class="card"><h2>知识库文档</h2>${docs}${universal ? '<div class="muted" style="margin-top:8px">通用文档：' + universal + '</div>' : ''}</div>`;
 }
 
 /* ---------------- admin ---------------- */

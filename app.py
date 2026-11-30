@@ -794,6 +794,66 @@ def get_stats(request: Request, days: int = 30):
     }
 
 
+# ---------------- project workbench ----------------
+@app.get('/api/projects')
+def project_list(request: Request):
+    username = require_user(request)
+    counts = {}
+    for c in query_cases(username):
+        name = (c.get('project') or '').strip()
+        if name:
+            counts[name] = counts.get(name, 0) + 1
+    return {'items': [{'name': k, 'case_count': v}
+                      for k, v in sorted(counts.items(), key=lambda kv: -kv[1])]}
+
+
+@app.get('/api/projects/{name}/overview')
+def project_overview(name: str, request: Request):
+    username = require_user(request)
+    name = (name or '').strip()
+    if not name:
+        raise HTTPException(400, '项目名不能为空')
+    cases = [c for c in query_cases(username) if (c.get('project') or '').strip() == name]
+    if not cases and not is_admin(username):
+        raise HTTPException(404, '项目不存在或无权访问')
+
+    def counts_of(key):
+        m = {}
+        for c in cases:
+            v = c.get(key) or '未填写'
+            m[v] = m.get(v, 0) + 1
+        return sorted(m.items(), key=lambda kv: -kv[1])
+
+    open_cases = [c for c in cases if c.get('status') != 'closed']
+    analyses_total = sum(len(repo.list_analyses(c['id'])) for c in cases)
+    all_docs = repo.list_docs(name)
+    docs = [knowledge.brief(d) for d in all_docs if (d.get('project') or '').strip() == name]
+    universal = [knowledge.brief(d) for d in all_docs if not (d.get('project') or '').strip()]
+    members = set(repo.project_members(name))
+    for c in cases:
+        for u in (c.get('owner'), c.get('assignee')):
+            if u:
+                members.add(u)
+    recent = sorted(cases, key=lambda c: str(c.get('updated_at') or ''), reverse=True)[:10]
+    return {
+        'name': name,
+        'case_count': len(cases),
+        'open_count': len(open_cases),
+        'analyses_total': analyses_total,
+        'tokens_in': sum((c.get('usage') or {}).get('prompt_tokens', 0) for c in cases),
+        'tokens_out': sum((c.get('usage') or {}).get('completion_tokens', 0) for c in cases),
+        'knowledge_docs': len(docs),
+        'universal_docs': len(universal),
+        'members': sorted(members),
+        'cases_by_status': [{'key': k, 'label': STATUS_LABELS.get(k, k), 'count': v} for k, v in counts_of('status')],
+        'cases_by_grade': [{'key': k, 'count': v} for k, v in counts_of('grade')],
+        'cases_by_module': [{'key': k, 'count': v} for k, v in counts_of('module')],
+        'recent_cases': [case_brief(c) for c in recent],
+        'documents': docs,
+        'universal_documents': universal,
+    }
+
+
 # ---------------- admin: users / projects / audit ----------------
 def _require_admin(request):
     username = require_user(request)
@@ -2330,7 +2390,7 @@ def health():
         counts = repo.counts()
     except Exception:
         counts = {}
-    return {'ok': True, 'version': '0.9.1', 'storage': 'sqlite',
+    return {'ok': True, 'version': '0.9.2', 'storage': 'sqlite',
             'providers': len(ai.PROVIDERS), 'counts': counts,
             'dingtalk': {'configured': dingtalk.public_config()['configured'],
                          'enabled': dingtalk.public_config()['enabled']},
