@@ -18,7 +18,7 @@ import urllib.parse
 
 import httpx
 
-import repo
+from triage.storage import repo
 
 CFG_KEY = 'dingtalk_config'
 AUTH_URL = 'https://login.dingtalk.com/oauth2/auth'

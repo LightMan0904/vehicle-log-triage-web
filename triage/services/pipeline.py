@@ -8,7 +8,7 @@ import subprocess
 import sys
 from datetime import datetime
 
-import ai
+from triage.services import ai
 
 # Hard-coded budgets (removed from the settings UI on purpose)
 WINDOW_BEFORE_MIN = 2

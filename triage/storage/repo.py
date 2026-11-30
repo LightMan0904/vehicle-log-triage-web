@@ -16,11 +16,13 @@ import sqlite3
 import threading
 import time
 
-APP_DIR = os.path.dirname(os.path.abspath(__file__))
-DATA_DIR = os.environ.get('TRIAGE_DATA_DIR') or os.path.join(APP_DIR, 'data')
-DB_PATH = os.environ.get('TRIAGE_DB') or os.path.join(DATA_DIR, 'triage.db')
-CASES_DIR = os.path.join(DATA_DIR, 'cases')
-USERS_PATH = os.path.join(DATA_DIR, 'users.json')
+from triage import config
+
+APP_DIR = config.ROOT
+DATA_DIR = config.DATA_DIR
+DB_PATH = config.DB_PATH
+CASES_DIR = config.CASES_DIR
+USERS_PATH = config.USERS_PATH
 
 _lock = threading.Lock()
 

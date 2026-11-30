@@ -4,7 +4,7 @@
 
 配套技能：[vehicle-log-triage](https://github.com/LightMan0904/vehicle-log-triage)（测试视角的日志分析方法、故障模式库与预处理脚本）。
 
-> 当前版本：**v1.0.0 稳定版**（SQLite 轻量数据层 + 案件闭环 + RBAC/审计 + 钉钉（可选）+ 通知（规则可配）+ 知识库 + 统计 + 项目工作台 + 相似案件 + 关联/合并 + 附件预览/下载/缺陷单 + 批量操作与报告 ZIP + 备份恢复 + 运维脚本 + 人工改稿与对照 + 全局搜索，已脱敏，不含任何真实项目/设备/密钥信息）。
+> 当前版本：**v1.1.0**（v1.0.0 稳定版 + 项目结构重构：`triage/` 包化、根目录仅保留兼容入口 `app.py`；功能/接口/数据目录不变，全量回归通过）。
 
 ## 为什么不是“给日志套一个聊天框”
 
@@ -337,12 +337,17 @@ rm -rf tests/_data
 
 ```
 .
-├─ app.py            # FastAPI：账号、案件、状态机、导出、分析调度、看门狗
-├─ repo.py           # SQLite 仓储层（标准库 sqlite3）+ v0.2 JSON 迁移
-├─ pipeline.py       # 预处理 + 证据构建 + AI 提示词
-├─ ai.py             # 多厂商客户端（OpenAI 兼容 + Anthropic）
-├─ static/           # 前端（原生 JS，无需构建）
-├─ tests/            # 单测 / 真实日志测试 / 冒烟测试
+├─ app.py                 # 兼容入口（uvicorn app:app），实际实现在 triage/legacy_routes.py
+├─ triage/
+│  ├─ config.py           # 项目根/数据/静态资源路径、版本号（唯一来源）
+│  ├─ legacy_routes.py    # FastAPI 路由（v1.2.0 计划拆分为 routers/）
+│  ├─ storage/repo.py     # SQLite 仓储层（标准库 sqlite3）+ v0.2 JSON 迁移
+│  └─ services/           # ai.py 多厂商客户端 / pipeline.py 预处理与提示词 /
+│                         # knowledge.py 知识库 / similar.py 相似案件 /
+│                         # notify.py 钉钉群机器人 / dingtalk.py 钉钉登录 / backup.py 备份恢复
+├─ static/                # 前端（原生 JS，无需构建）
+├─ tests/                 # 单测 / 真实日志测试 / 冒烟测试 / 一键回归 run_all.py
+├─ start.ps1 / start.sh / check.ps1 / check.sh   # 启动与健康检查脚本
 └─ requirements.txt
 ```
 
@@ -359,7 +364,7 @@ rm -rf tests/_data
 - 覆盖：repo 单测、smoke、53 MB 真实日志全流程、备份恢复、批量操作、批量报告 ZIP、钉钉 mock 登录、附件下载/缺陷单、全局搜索、知识库、关联/合并、通知与规则、附件预览、项目工作台、结果对照/采用、人工改稿、相似案件、统计看板、Windows 运维脚本。
 - 明细见 [tests/REGRESSION.md](tests/REGRESSION.md)。
 
-## 已知限制（v1.0.0）
+## 已知限制（v1.1.0）
 
 - 本地单机：没有找回密码/邮箱验证；管理员由第一个注册账号产生，后续可在「管理」页调整
 - 钉钉登录需要企业自建应用与可登记的回调地址；没有权限时直接跳过，不影响使用
@@ -371,6 +376,7 @@ rm -rf tests/_data
 
 ## 版本
 
+- v1.1.0 — 项目结构重构：`triage/` 包化，根目录仅保留兼容入口（2026-11-30）
 - v1.0.0 — 稳定版：功能冻结 + 全量回归 20/20（2026-11-30）
 - v0.9.4 — 全局搜索（案件/文档/附件）（2026-11-30）
 - v0.9.3 — 通知增强与规则配置（2026-11-30）

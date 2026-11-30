@@ -5,7 +5,7 @@
 Reuses the knowledge tokenizer (ASCII words + Chinese bigrams). Ranking is
 intentionally simple and explainable: matched terms + project/module bonuses.
 """
-import knowledge
+from triage.services import knowledge
 
 
 def _probe_text(probe):

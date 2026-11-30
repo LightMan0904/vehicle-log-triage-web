@@ -6,7 +6,7 @@ No embedding model, no external service: ASCII words + Chinese bigrams scoring.
 """
 import re
 
-import repo
+from triage.storage import repo
 
 MAX_CONTENT = 200000
 MAX_TITLE = 120

@@ -18,7 +18,8 @@ import sqlite3
 import time
 import zipfile
 
-import repo
+from triage import config
+from triage.storage import repo
 
 FORMAT = 1
 MAX_DB_BYTES = 512 * 1024 * 1024      # uncompressed DB in a backup
@@ -28,7 +29,7 @@ REQUIRED_TABLES = {'users', 'cases', 'sessions', 'meta'}
 
 def _app_version():
     try:
-        return open(os.path.join(repo.APP_DIR, 'VERSION'), encoding='utf-8').read().strip()
+        return open(config.VERSION_FILE, encoding='utf-8').read().strip()
     except Exception:
         return ''
 

@@ -1,5 +1,19 @@
 # 变更记录
 
+## v1.1.0 — 2026-11-30
+
+**项目结构重构（行为不变）。**
+
+- 根目录不再散落 Python 模块：新增 `triage/` 包，按层拆分
+  - `triage/config.py`：项目根/数据/静态资源路径与版本号的唯一来源
+  - `triage/storage/repo.py`：SQLite 仓储层
+  - `triage/services/`：`ai.py`、`pipeline.py`、`knowledge.py`、`similar.py`、`notify.py`、`dingtalk.py`、`backup.py`
+  - `triage/legacy_routes.py`：原 `app.py` 的 FastAPI 路由（后续 v1.2.0 再拆 `routers/`）
+- 根 `app.py` 保留为 5 行兼容入口，`uvicorn app:app`、`start.ps1/start.sh`、README 命令均不变
+- 路径统一由 `triage/config.py` 推导（`TRIAGE_DATA_DIR`/`TRIAGE_DB` 语义不变）；健康接口版本改为读 `VERSION` 文件
+- `tests/test_repo.py` 改为 `from triage.storage import repo`；其余测试全部走 HTTP，不受影响
+- 全量回归通过（20/20），无数据库 schema / 数据目录 / API 变化
+
 ## v1.0.0 — 2026-11-30
 
 **稳定版：功能冻结 + 全量回归通过。**

@@ -18,7 +18,7 @@ import urllib.parse
 
 import httpx
 
-import repo
+from triage.storage import repo
 
 CFG_KEY = 'notify_config'
 DEFAULT_CONFIG = {'enabled': False, 'webhook_url': '', 'secret': ''}

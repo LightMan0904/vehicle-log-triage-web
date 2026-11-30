@@ -15,7 +15,7 @@ tmp = tempfile.mkdtemp(prefix='triage_repo_test_')
 os.environ['TRIAGE_DATA_DIR'] = tmp
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-import repo  # noqa: E402
+from triage.storage import repo  # noqa: E402
 
 try:
     # prepare legacy v0.2 JSON storage
