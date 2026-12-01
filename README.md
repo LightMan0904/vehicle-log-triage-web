@@ -6,6 +6,45 @@
 
 > 当前版本：**v1.1.3**（界面重构 + BUG 工作台 + 分析体验升级：三栏 Shell/按钮 2 秒提示/实时分析控制台/AI 对话再分析/按需报告/默认深度分析自动升级；全量回归 29/29 通过）。后续按 0.0.1 累积发布，减少 GitHub 提交频率，目标 v2.0.0 达到可用状态。
 
+## 界面示例
+
+> 以下截图均使用内置演示数据（demo_tester / 项目A / 示例 BUG），不含真实项目、真实日志或密钥信息。
+
+### BUG 工作台（核心）
+一句话定位、证据清单、疑似机制 + 右侧分析链路；AI 对话再分析，确认定位后才生成报告。
+
+![BUG 工作台](docs/screenshots/02-bug-workspace.png)
+
+### 分析进行中
+实时阶段/耗时、推理过程、输出尾部、取消按钮；刷新页面可恢复。
+
+![分析进度](docs/screenshots/03-analysis-progress.png)
+
+### BUG 库与三栏布局
+左侧主导航、中间工作区、右侧概览；筛选、批量操作与状态一目了然。
+
+![BUG 库](docs/screenshots/01-bug-list.png)
+
+### 右侧链式抽屉
+预处理 / 时间线 / 分层定界 / 疑似机制 / 待确认项 / 交接单，点击向左展开。
+
+![右侧抽屉](docs/screenshots/04-right-rail-drawer.png)
+
+### AI 对话再分析 + 按需报告
+补充现象/方向/资料后触发下一轮分析；确认定位方向后生成/导出报告。
+
+![AI 对话与报告](docs/screenshots/05-ai-chat-report.png)
+
+### 按钮 2 秒提示与底部弹窗
+
+| 按钮悬停 2 秒提示 | 底部中心分类弹窗 |
+|---|---|
+| ![按钮提示](docs/screenshots/06-button-tooltip.png) | ![底部弹窗](docs/screenshots/07-bottom-toasts.png) |
+
+### 新建 BUG
+
+![新建 BUG](docs/screenshots/08-new-bug.png)
+
 ## 为什么不是“给日志套一个聊天框”
 
 | 层 | 谁做 | 在本项目里 |

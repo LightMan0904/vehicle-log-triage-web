@@ -537,17 +537,17 @@ async function loadCases() {
     let rows = '';
     for (const c of data.items) {
       const open = '<a href="#/case/' + encodeURIComponent(c.id) + '">' + esc(c.title) + '</a>';
+      const parts = String(c.event_time || '-').split(' ');
+      const timeCell = esc(parts[0] || '-') + (parts[1] ? '<br>' + esc(parts[1]) : '');
       rows += '<tr>'
         + (st.trash ? '' : '<td><input type="checkbox" class="rowchk" value="' + esc(c.id) + '"></td>')
-        + '<td>' + esc(c.event_time || '-') + '</td>'
+        + '<td class="nowrap">' + timeCell + '</td>'
         + '<td>' + open + '</td>'
-        + '<td>' + esc(c.project || '-') + '</td>'
-        + '<td>' + esc(c.module || '-') + '</td>'
-        + '<td><span class="tag">' + esc(c.grade || 'P1') + '</span></td>'
-        + '<td>' + statusTag(c.status) + '</td>'
-        + '<td>' + esc(c.assignee || c.owner || '-') + '</td>'
-        + '<td class="muted">' + ((c.tokens_in || 0) + (c.tokens_out || 0)) + '</td>'
-        + '<td>' + (st.trash
+        + '<td class="nowrap">' + esc(c.project || '-') + ' / ' + esc(c.module || '-') + '</td>'
+        + '<td class="nowrap"><span class="tag">' + esc(c.grade || 'P1') + '</span></td>'
+        + '<td class="nowrap">' + statusTag(c.status) + '</td>'
+        + '<td class="nowrap">' + esc(c.assignee || c.owner || '-') + '</td>'
+        + '<td class="nowrap">' + (st.trash
           ? '<button class="mini" data-restore="' + esc(c.id) + '" data-tip="从回收站恢复">恢复</button>'
             + (me.is_admin ? ' <button class="mini danger" data-hard="' + esc(c.id) + '" data-tip="彻底删除（不可恢复）">彻底删除</button>' : '')
           : '<a class="tag brand" href="#/case/' + encodeURIComponent(c.id) + '">打开</a>') + '</td>'
@@ -556,7 +556,7 @@ async function loadCases() {
     const pages = Math.max(1, Math.ceil(data.total / (data.page_size || 20)));
     box.innerHTML = batchBar + '<table><thead><tr>'
       + (st.trash ? '' : '<th><input type="checkbox" id="chk-all"></th>')
-      + '<th>问题时间</th><th>标题</th><th>项目</th><th>模块</th><th>分级</th><th>状态</th><th>指派</th><th>tokens</th><th>操作</th></tr></thead><tbody>'
+      + '<th>问题时间</th><th>标题</th><th>项目 / 模块</th><th>分级</th><th>状态</th><th>指派</th><th>操作</th></tr></thead><tbody>'
       + rows + '</tbody></table>'
       + '<div class="row pager"><span class="muted">共 ' + data.total + ' 条 · 第 ' + data.page + '/' + pages + ' 页</span><span class="grow"></span>'
       + '<button id="pg-prev" data-tip="上一页" ' + (data.page <= 1 ? 'disabled' : '') + '>上一页</button>'
@@ -842,7 +842,7 @@ async function renderCase(id) {
   ${c.merged_into ? '<div class="notice warn">该 BUG 已合并到 <a href="#/case/' + encodeURIComponent(c.merged_into) + '" data-case-title="' + esc(c.merged_into) + '">主 BUG</a></div>' : ''}
   <div id="analysis-console-wrap"></div>
   <div id="bug-core">${bugCoreHtml(c, result, analyzing)}</div>
-  ${bugChatHtml(c, analyzing)}
+  ${analyzing ? '' : bugChatHtml(c, analyzing)}
   ${bugReportHtml(c, result)}
   <div id="edit-panel" style="display:none;margin-top:14px"></div>
   <div id="legacy-sections" hidden>
@@ -880,11 +880,16 @@ async function renderCase(id) {
   bindCaseActions(ctx, similarHtml, anaRows);
   if (result) buildManualBox(ctx);
   buildBugRail(ctx);
-  if (analyzing) startPoll(id);
-  else BUGUI.setStatusbar({ version: appVersion, bug: c.title, phase: statusLabel(c.status), tokens: (u.prompt_tokens || 0) + (u.completion_tokens || 0), online: true });
+  if (analyzing) {
+    startPoll(id);
+    BUGUI.setStatusbar({ version: appVersion, bug: c.title, phase: '分析中', tokens: (u.prompt_tokens || 0) + (u.completion_tokens || 0), online: true });
+  } else {
+    BUGUI.setStatusbar({ version: appVersion, bug: c.title, phase: statusLabel(c.status), tokens: (u.prompt_tokens || 0) + (u.completion_tokens || 0), online: true });
+  }
 }
 
 function bugCoreHtml(c, result, analyzing) {
+  if (!result && analyzing) return '';
   if (!result) {
     return '<div class="card"><div class="section-title"><h2>还没有分析结果</h2></div>'
       + '<div class="muted">上传日志并预处理后，点右上角「深度分析」。分析会先定向检索、再生成报告与结构字段，过程可在上方实时查看。</div></div>';
@@ -1379,7 +1384,8 @@ async function buildReport(ctx) {
 
 function startPoll(id) {
   stopPoll();
-  let last = '';
+  const ctx = window._bugCtx || {};
+  let last = ((ctx.c && ctx.c.active_analysis) || '') + '|' + ((ctx.c && ctx.c.status) || '');
   pollTimer = setInterval(async () => {
     try {
       const c = await api('/api/cases/' + encodeURIComponent(id));
@@ -1426,8 +1432,8 @@ function renderProgress(rec) {
       <button class="mini" id="btn-cancel-console" data-tip="停止当前分析">取消分析</button>
     </div>
     <div class="console-steps">${steps.map((s, i) => '<span class="console-step ' + (i < cur ? 'done' : i === cur ? 'active' : '') + '">' + s[1] + '</span>').join('')}</div>
-    ${rec.reasoning_text ? '<details style="margin-top:8px"><summary class="muted">推理过程（尾部）</summary><pre class="evidence" style="max-height:200px;overflow:auto">' + esc(rec.reasoning_text) + '</pre></details>' : ''}
-    ${rec.progress_text ? '<div class="muted" style="margin-top:8px">实时输出（尾部）</div><pre class="evidence" style="max-height:180px;overflow:auto">' + esc(rec.progress_text) + '</pre>' : ''}
+    ${((rec.phase || '').indexOf('analysis') === 0 && rec.reasoning_text) ? '<details style="margin-top:8px"><summary class="muted">推理过程（尾部）</summary><pre class="evidence" style="max-height:200px;overflow:auto">' + esc(rec.reasoning_text) + '</pre></details>' : ''}
+    ${((rec.phase || '').indexOf('analysis') === 0 && rec.progress_text) ? '<div class="muted" style="margin-top:8px">实时输出（尾部）</div><pre class="evidence" style="max-height:180px;overflow:auto">' + esc(rec.progress_text) + '</pre>' : ''}
   </div>`;
   const cb = document.getElementById('btn-cancel-console');
   if (cb) cb.onclick = async () => {

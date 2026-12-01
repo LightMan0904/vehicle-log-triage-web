@@ -58,7 +58,13 @@ table { width: 100%; border-collapse: collapse; }
 th, td { text-align: left; padding: 9px 10px; border-bottom: 1px solid var(--line); font-size: 13px; vertical-align: top; }
 th { color: var(--muted); font-weight: 500; font-size: 12px; background: #fafbfc; }
 tr:hover td { background: #fafcff; }
-.tag { display: inline-block; padding: 1px 8px; border-radius: 10px; font-size: 12px; background: #eef1f4; color: #444; }
+.tag { display: inline-block; padding: 1px 8px; border-radius: 10px; font-size: 12px; background: #eef1f4; color: #444; white-space: nowrap; }
+#list-box { overflow-x: auto; }
+#list-box table th:nth-child(2) { min-width: 112px; }
+#list-box table th:nth-child(3) { min-width: 210px; max-width: 300px; }
+#list-box table td:nth-child(3) { white-space: normal; word-break: break-word; }
+#list-box table td:nth-child(3) a { word-break: break-word; }
+.nowrap { white-space: nowrap; }
 .tag.ok { background: #e6f4ea; color: var(--ok); }
 .tag.warn { background: #fff4e5; color: var(--warn); }
 .tag.err { background: #fde8e8; color: var(--err); }
