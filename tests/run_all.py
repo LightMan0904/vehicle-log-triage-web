@@ -31,12 +31,14 @@ UNIT_TESTS = [
     ('skillpack_unit', 'test_skillpack.py'),
     ('analysis_phases_unit', 'test_analysis_phases.py'),
     ('retrieval_unit', 'test_retrieval.py'),
+    ('ui_contract_unit', 'test_ui_contract.py'),
 ]
 
 SERVER_TESTS = [
     ('smoke_core', 'smoke_test.py'),
     ('time_parse', 'test_time_parse.py'),
     ('analysis_flow', 'test_analysis_flow.py'),
+    ('chat_locate', 'test_chat_locate.py'),
     ('real_case_53MB', 'test_real_case.py'),
     ('backup_restore', 'test_backup.py'),
     ('batch_ops', 'test_batch.py'),

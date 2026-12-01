@@ -55,7 +55,7 @@ def main():
     assert r['rules']['webhook']['assign'] is True and r['rules']['webhook']['comment'] is False
     print('OK  默认规则：站内全开；Webhook 仅指派/分析，评论/状态默认不推')
 
-    c1 = mk_case(a, '通知规则案件一 ' + suffix)
+    c1 = mk_case(a, '通知规则BUG一 ' + suffix)
     cid = c1['id']
 
     # assign trigger
@@ -91,7 +91,7 @@ def main():
 
     # disable in-app assign, new case assign -> no notification
     a.post(BASE + '/api/admin/notify/rules', json={'inapp': {'assign': False}}).raise_for_status()
-    c2 = mk_case(a, '通知规则案件二 ' + suffix)
+    c2 = mk_case(a, '通知规则BUG二 ' + suffix)
     before = len(notif(b, 'assign')['items'])
     a.post(BASE + '/api/cases/%s/assign' % c2['id'], json={'assignee': name_b}).raise_for_status()
     assert len(notif(b, 'assign')['items']) == before, 'in-app assign should be disabled'

@@ -73,7 +73,7 @@ def main():
     a.post(BASE + '/api/cases/%s/upload' % cid, params={'name': 'demo.log'},
            content=log_text.encode(), headers={'Content-Type': 'application/octet-stream'}).raise_for_status()
     a.post(BASE + '/api/cases/%s/preprocess' % cid).raise_for_status()
-    print('OK  案件创建 + 上传 + 预处理')
+    print('OK  BUG创建 + 上传 + 预处理')
 
     # ---- RBAC: non-owner cannot view/edit ----
     r = b.get(BASE + '/api/cases/%s' % cid)
@@ -162,7 +162,7 @@ def main():
     for need in ('login', 'case_create', 'case_update', 'case_analyze', 'admin_user_update', 'cases_export'):
         assert need in actions, 'audit missing ' + need
     assert any(x['action'] == 'login_failed' for x in logs) or True
-    print('OK  审计日志（%d 条，覆盖登录/案件/管理/导出）' % len(logs))
+    print('OK  审计日志（%d 条，覆盖登录/BUG/管理/导出）' % len(logs))
 
     print('\nALL PASSED  (case id: %s)' % cid)
 

@@ -54,7 +54,7 @@ def main():
     a.post(BASE + '/api/auth/register', json={'username': 'cp_admin_' + suffix, 'password': '123456'}).raise_for_status()
     b.post(BASE + '/api/auth/register', json={'username': 'cp_user_' + suffix, 'password': '123456'}).raise_for_status()
 
-    case = mk_case(a, '对照测试案件 ' + suffix)
+    case = mk_case(a, '对照测试BUG ' + suffix)
     cid = case['id']
     log = ('[10:00:01:000]2026-01-01 10:00:00 INFO boot\n'
            '[10:00:02:000]2026-01-01 10:00:01 WARN payload parse fail msgId=0x55\n').encode()

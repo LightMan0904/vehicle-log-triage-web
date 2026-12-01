@@ -67,7 +67,7 @@ def load_method_pack(skill_dir, module='', max_chars=DEFAULT_MAX_CHARS, extra_re
                 break
     text = '\n\n'.join(picked).strip()
     if module:
-        text = ('当前案件模块：%s。优先按该模块的指纹/协议表排查。\n\n' % module) + text
+        text = ('当前BUG模块：%s。优先按该模块的指纹/协议表排查。\n\n' % module) + text
     if len(text) > max_chars:
         text = text[:max_chars].rstrip() + '\n…（方法提示包已按 %d 字符截断）' % max_chars
     result = (text, {'source': skill_md, 'sections': titles, 'chars': len(text)})

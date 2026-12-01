@@ -3,28 +3,60 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>车载日志问题定位控制台</title>
+<title>车载日志 BUG 定位台</title>
 <link rel="stylesheet" href="/static/style.css">
 </head>
-<body>
-<header>
-  <h1>车载日志问题定位控制台</h1>
+<body class="is-app">
+<header class="topbar">
+  <a class="brand" href="#/">
+    <span class="brand-mark">BUG</span>
+    <span>车载日志 BUG 定位台</span>
+  </a>
   <span class="sub">vehicle-log-triage · 测试视角（定界不定因）</span>
-  <nav>
-    <a href="#/">案件</a>
-    <a href="#/new">新建案件</a>
-    <a href="#/projects">项目</a>
-    <a href="#/notifications" id="nav-notify">通知</a>
-    <a href="#/knowledge">知识库</a>
-    <a href="#/stats">统计</a>
-    <a href="#/admin" id="nav-admin" style="display:none">管理</a>
-    <a href="#/settings">设置</a>
-  </nav>
-  <input id="global-q" class="global-q" placeholder="搜索案件/文档/附件" title="回车搜索（案件、知识库文档、附件名）">
+  <span class="grow"></span>
+  <input id="global-q" class="global-q" placeholder="搜索 BUG / 文档 / 附件" title="回车搜索（BUG、知识库文档、附件名）">
+  <a href="#/notifications" id="nav-notify" class="topbar-link" data-tip="查看通知（分析完成/失败/指派/评论）">通知 <span id="notify-badge" class="badge" style="display:none"></span></a>
   <span id="userbox" class="muted"></span>
 </header>
-<main id="app"></main>
-<div class="toast" id="toast"></div>
+
+<div class="shell" id="shell">
+  <aside class="nav-rail" id="nav-rail" aria-label="主导航">
+    <div class="nav-group">
+      <a href="#/" data-nav="/" data-tip="BUG 列表与筛选">BUG 库</a>
+      <a href="#/new" data-nav="/new" data-tip="上传日志并新建 BUG">+ 新建 BUG</a>
+    </div>
+    <div class="nav-group">
+      <a href="#/projects" data-nav="/projects" data-tip="按项目聚合 BUG 与成员">项目</a>
+      <a href="#/notifications" data-nav="/notifications" data-tip="站内通知">通知</a>
+      <a href="#/knowledge" data-nav="/knowledge" data-tip="知识库文档（分析依据）">知识库</a>
+      <a href="#/stats" data-nav="/stats" data-tip="BUG/分析统计看板">统计</a>
+    </div>
+    <div class="nav-group nav-bottom">
+      <a href="#/admin" id="nav-admin" data-nav="/admin" style="display:none" data-tip="用户/权限/审计/系统管理">管理</a>
+      <a href="#/settings" data-nav="/settings" data-tip="模型/技能目录/通知等设置">设置</a>
+    </div>
+  </aside>
+
+  <main id="app"></main>
+
+  <aside class="insight-rail" id="insight-rail" aria-label="分析上下文" hidden></aside>
+</div>
+
+<aside class="rail-drawer" id="rail-drawer" hidden aria-label="详情抽屉">
+  <div class="rail-drawer-head">
+    <b id="rail-drawer-title">详情</b>
+    <span class="grow"></span>
+    <button class="mini" id="rail-drawer-close" data-tip="关闭详情抽屉">关闭 ×</button>
+  </div>
+  <div class="rail-drawer-body" id="rail-drawer-body"></div>
+</aside>
+<div class="drawer-backdrop" id="drawer-backdrop" hidden></div>
+
+<footer class="statusbar" id="statusbar"></footer>
+<div class="toast-stack" id="toast-stack"></div>
+<div class="tooltip" id="tooltip" role="tooltip"></div>
+<div class="confirm-stack" id="confirm-stack"></div>
+<script src="/static/ui.js"></script>
 <script src="/static/app.js"></script>
 </body>
 </html>

@@ -51,12 +51,14 @@ def make_case():
 
 
 class FakeChat:
-    def __init__(self, json_retries=0, md_truncate=False, json_truncate=False, plans=None):
+    def __init__(self, json_retries=0, md_truncate=False, json_truncate=False, plans=None,
+                 json_payloads=None):
         self.calls = []
         self.json_retries = json_retries
         self.md_truncate = md_truncate
         self.json_truncate = json_truncate
         self.plans = list(plans or [])
+        self.json_payloads = list(json_payloads or [])
 
     def __call__(self, settings, messages, max_tokens=0, json_mode=True, temperature=0.2, timeout=180):
         system = messages[0].get('content', '')
@@ -83,7 +85,8 @@ class FakeChat:
                 return 'not json at all', {
                     'prompt_tokens': 10, 'completion_tokens': 5,
                     'finish_reason': 'stop', 'json_mode_used': True}
-            return json.dumps(JSON_OK, ensure_ascii=False), {
+            payload = self.json_payloads.pop(0) if self.json_payloads else JSON_OK
+            return json.dumps(payload, ensure_ascii=False), {
                 'prompt_tokens': 200, 'completion_tokens': 100,
                 'finish_reason': 'stop', 'json_mode_used': True}
         # phase A: markdown
@@ -112,14 +115,18 @@ def run_case(profile, fake, case=None, skill=None, case_dir=None, retrieval=Fals
 
 
 def test_profile_mapping():
-    assert pipeline.profile_for_case({'grade': 'P0'}) == 'p0'
-    assert pipeline.profile_for_case({'grade': 'P1'}) == 'p1'
-    assert pipeline.profile_for_case({'grade': 'P2'}) == 'p2'
-    assert pipeline.profile_for_case({}) == 'p2'
+    assert pipeline.profile_for_case({'grade': 'P0'}) == 'auto'
+    assert pipeline.profile_for_case({'grade': 'P1'}) == 'auto'
+    assert pipeline.profile_for_case({'grade': 'P2'}) == 'auto'
+    assert pipeline.profile_for_case({}) == 'auto'
+    assert pipeline.DEFAULT_PROFILE == 'auto'
+    assert pipeline.PROFILES['auto']['md_tokens'] == 16000
+    assert pipeline.PROFILES['auto']['max_tokens'] == 12000
+    assert pipeline.PROFILES['auto']['retrieval_rounds'] == 5
     assert pipeline.PROFILES['p2']['max_tokens'] == 5000
     assert pipeline.PROFILES['p2']['md_tokens'] == 6000
     assert pipeline.PROFILES['p0']['max_tokens'] == 9000
-    print('OK  档位映射：P0/P1/P2 -> p0/p1/p2；预算 p2=5000/6000, p0=9000/12000')
+    print('OK  档位：默认 auto（唯一 UI 档），旧 p0/p1/p2 仅 API 兼容')
 
 
 def test_two_phase_success():
@@ -218,6 +225,27 @@ def test_retrieval_invalid_plan_falls_back():
           % usage['retrieval']['errors'])
 
 
+def test_auto_adaptive_fill():
+    d, _skill = make_case_dir()
+    with open(os.path.join(d, 'txt', 'slice_x.log.txt'), 'w', encoding='utf-8') as f:
+        f.write('[18:47:24:000]2026-11-24 18:47:21 WARN payload parse fail msgId=0x55\n')
+    c = make_case()
+    c['files'] = [{'name': 'x.log', 'kind': 'log', 'size': 10}]
+    no_token = dict(JSON_OK)
+    with_token = dict(JSON_OK)
+    with_token['summary'] = '定界到 L4：0x55 提示链路异常'
+    with_token['boundary'] = dict(JSON_OK['boundary'], conclusion='定界到 L4：0x55 提示链路异常')
+    fake = FakeChat(json_payloads=[no_token, with_token])
+    result, usage, calls = run_case('auto', fake, case=c, case_dir=d)
+    assert usage['profile'] == 'auto' and usage['auto'] is True, usage
+    assert '0x55' in result.get('summary', ''), result.get('summary')
+    assert any(x.get('stage') == 'core_evidence_fill' for x in usage.get('adaptive') or []), usage.get('adaptive')
+    phases = [a['phase'] for a in usage['attempts']]
+    assert any(p.startswith('json_adaptive') for p in phases), phases
+    print('OK  auto 自适应补证：%s -> 结论含 0x55（adaptive=%s）'
+          % (phases, usage.get('adaptive')))
+
+
 def main():
     test_profile_mapping()
     test_two_phase_success()
@@ -228,6 +256,7 @@ def main():
     test_p0_budget()
     test_retrieval_round_enabled()
     test_retrieval_invalid_plan_falls_back()
+    test_auto_adaptive_fill()
     print('\nALL PASSED')
 
 

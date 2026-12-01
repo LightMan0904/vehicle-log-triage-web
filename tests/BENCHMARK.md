@@ -10,7 +10,7 @@
 | 项 | 值 |
 |---|---|
 | 版本 | v1.1.2 |
-| 案件 | 真实 OTA 案例：某车型 / OTA，46.9 MB 系统日志 + 8.6 MB 串口 trace |
+| BUG | 真实 OTA 案例：某车型 / OTA，46.9 MB 系统日志 + 8.6 MB 串口 trace |
 | 模型 | deepseek / **deepseek-flash**（用户本地设置；属 reasoning 类输出，思考内容也占 completion 预算） |
 | 档位 | p2（标准分析，P2 目标路径） |
 | 证据 | 证据引擎 v2，26,743 字符，命中 0x55×4、uCmdID×63、gbk×6、payload parse fail×2、ProcMappCmd×1、uOtaStep×12、0x8108×2 |
@@ -49,7 +49,7 @@
 
 - **Markdown 报告可能截断**：reasoning 模型思考内容占用 completion tokens，p2 报告在 9~10K 字符处可能被截断（JSON 六字段完整）；p0 实测重试后 Markdown 完整。需要完整长文时用 p0 或提高 `md_tokens`/换非 reasoning 模型。
 - **检索计划预算**：reasoning 模型下计划 JSON 也占思考 tokens；p2 需 2000 tokens 并带重试，否则检索会被跳过（第 2 轮即此问题）。
-- **p0 实测结果**：本案例 5/5、六字段完整、Markdown 完整；耗时约 3 分钟、prompt 85K / completion 34K tokens。更难/更大案件仍建议先试 p2，再升 p0。
+- **p0 实测结果**：本案例 5/5、六字段完整、Markdown 完整；耗时约 3 分钟、prompt 85K / completion 34K tokens。更难/更大BUG仍建议先试 p2，再升 p0。
 - **模型差异**：不同厂商/模型的 reasoning 预算与 JSON 能力不同；设置页"测试连接"会提示 JSON 模式降级。
 - 真实调用约 80K~85K prompt + 24K~34K completion tokens/次，请按自己的模型单价评估费用。
 
@@ -61,4 +61,4 @@
 | 证据多、需要成功/失败对照 | p1（增强，3 轮检索） |
 | P0/跨方/偶发/需复盘，接受 3~10 分钟与更高 token | p0（调查模式，4 轮检索） |
 
-如果真实跑出现"检索跳过/报告空/JSON 失败"，先看案件页「历史分析 → 错误详情」里的 phases/attempts 与原始输出，再决定换模型或升档。
+如果真实跑出现"检索跳过/报告空/JSON 失败"，先看BUG页「历史分析 → 错误详情」里的 phases/attempts 与原始输出，再决定换模型或升档。

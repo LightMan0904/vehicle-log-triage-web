@@ -46,23 +46,24 @@ def plan_schema():
             {'tool': 'protocol_stats', 'file': '可选'},
             {'tool': 'contrast', 'file': '可选'},
         ],
-        'limits': '每轮最多 6 条查询；grep 最多 80 行；pattern ≤120 字符；只读案件切片文件',
+        'limits': '每轮最多 6 条查询；grep 最多 80 行；pattern ≤120 字符；只读BUG切片文件',
     }
 
 
-def plan_messages(case, file_names, evidence_head, round_no, max_rounds, previous=''):
+def plan_messages(case, file_names, evidence_head, round_no, max_rounds, previous='',
+                  user_context=''):
     system = (
-        '你是车载日志定位助手，当前处于「定向检索」阶段。请根据案件信息、已有证据和上一轮检索结果，'
+        '你是车载日志定位助手，当前处于「定向检索」阶段。请根据BUG信息、已有证据和上一轮检索结果，'
         '提出下一轮最值得查的查询，输出严格 JSON，不要 markdown/解释。\n'
         '不要长篇推理：直接给查询计划，查询条数尽量少（1~3 条），每条都要能直接执行。\n'
-        '可用工具（只能查询案件内的切片文件，服务端会执行）：\n'
+        '可用工具（只能查询BUG内的切片文件，服务端会执行）：\n'
         '- list_files：列出可查询文件\n'
         '- grep：按正则查行，可选 start/end（HH:MM:SS）时间过滤，max 默认 40\n'
         '- context：读取某行的上下文（file + line + before/after，前后最多 2 行）\n'
         '- state_sequence：提取 uOtaStep/uOtaState 状态跳变\n'
         '- protocol_stats：统计 0x8108/0x55/uCmdID/nMsgId/ProcMappCmd/payload parse fail/gbk 等出现次数并取样\n'
         '- contrast：成功/失败关键词对照取样\n'
-        '注意：不要尝试读取案件以外的文件；查询失败会在结果里给出错误，可以调整后重试。\n'
+        '注意：不要尝试读取BUG以外的文件；查询失败会在结果里给出错误，可以调整后重试。\n'
         '输出 JSON 格式：\n%s' % json.dumps(plan_schema(), ensure_ascii=False, indent=2))
     case_brief = (
         '标题：%s\n时间：%s（%s）时间窗：%s\n项目/模块：%s / %s\n分级：%s\n现象：%s\n'
@@ -74,6 +75,9 @@ def plan_messages(case, file_names, evidence_head, round_no, max_rounds, previou
     user = case_brief
     if previous:
         user += '\n=== 上一轮检索结果 ===\n' + previous[-6000:]
+    if user_context:
+        user += ('\n=== 用户补充信息/方向（待验证假设，不得当证据；优先围绕它设计查询） ===\n'
+                 + user_context[:3000])
     user += '\n=== 当前证据摘要（前 8000 字符） ===\n' + (evidence_head or '')[:8000]
     user += '\n\n请输出第 %d/%d 轮查询计划 JSON。' % (round_no, max_rounds)
     return [{'role': 'system', 'content': system}, {'role': 'user', 'content': user}]
@@ -230,7 +234,7 @@ def execute_queries(case, case_dir, plan, budget=MAX_RESULT_CHARS):
         info = files.get(name)
         if not info:
             stats['errors'] += 1
-            add(header + '\n错误：文件不存在或未被案件引用：%s（可用：%s）'
+            add(header + '\n错误：文件不存在或未被BUG引用：%s（可用：%s）'
                 % (name, ', '.join(files.keys()) or '无'))
             continue
         path = _path_for(case_dir, name, info.get('kind'))

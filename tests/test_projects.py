@@ -43,10 +43,10 @@ def main():
     a.post(BASE + '/api/auth/register', json={'username': 'pj_admin_' + suffix, 'password': '123456'}).raise_for_status()
     b.post(BASE + '/api/auth/register', json={'username': 'pj_user_' + suffix, 'password': '123456'}).raise_for_status()
 
-    c1 = mk_case(a, '项目案件一 ' + suffix, 'demo')
-    c2 = mk_case(a, '项目案件二 ' + suffix, 'demo', 'P2')
-    c3 = mk_case(a, '项目案件三 ' + suffix, 'demo2')
-    b1 = mk_case(b, 'B 的项目案件 ' + suffix, 'demo3')
+    c1 = mk_case(a, '项目BUG一 ' + suffix, 'demo')
+    c2 = mk_case(a, '项目BUG二 ' + suffix, 'demo', 'P2')
+    c3 = mk_case(a, '项目BUG三 ' + suffix, 'demo2')
+    b1 = mk_case(b, 'B 的项目BUG ' + suffix, 'demo3')
 
     # one mock analysis on c2
     log = ('[10:00:01:000]2026-01-01 10:00:00 INFO boot\n'
@@ -69,7 +69,7 @@ def main():
 
     projs = {x['name']: x['case_count'] for x in a.get(BASE + '/api/projects').json()['items']}
     assert projs.get('demo') == 2 and projs.get('demo2') == 1 and projs.get('demo3') == 1, projs
-    print('OK  项目列表：按案件聚合（demo=2 / demo2=1 / demo3=1）')
+    print('OK  项目列表：按BUG聚合（demo=2 / demo2=1 / demo3=1）')
 
     d = a.get(BASE + '/api/projects/demo/overview').json()
     assert d['case_count'] == 2 and d['open_count'] == 2, d
@@ -79,7 +79,7 @@ def main():
     assert d['documents'][0]['title'] == 'demo 项目档案'
     assert sum(x['count'] for x in d['cases_by_grade']) == 2
     assert any(x['key'] == 'done' for x in d['cases_by_status'])
-    print('OK  项目总览：案件/分析/知识库/分级/状态聚合正确')
+    print('OK  项目总览：BUG/分析/知识库/分级/状态聚合正确')
 
     pb = {x['name']: x['case_count'] for x in b.get(BASE + '/api/projects').json()['items']}
     assert pb.get('demo3') == 1 and 'demo' not in pb, pb

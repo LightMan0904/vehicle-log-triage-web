@@ -44,7 +44,7 @@ def main():
     a.post(BASE + '/api/auth/register', json={'username': 'gs_admin_' + suffix, 'password': '123456'}).raise_for_status()
     b.post(BASE + '/api/auth/register', json={'username': 'gs_user_' + suffix, 'password': '123456'}).raise_for_status()
 
-    c1 = mk_case(a, KEY + ' 全局搜索案件 ' + suffix, 'demo')
+    c1 = mk_case(a, KEY + ' 全局搜索BUG ' + suffix, 'demo')
     a.post(BASE + '/api/cases/%s/upload' % c1['id'], params={'name': 'zqx_log_1.log'},
            content=b'line1\nline2\n', headers={'Content-Type': 'application/octet-stream'}).raise_for_status()
     a.post(BASE + '/api/cases/%s/upload' % c1['id'], params={'name': 'other.log'},
@@ -57,7 +57,7 @@ def main():
     assert any(x['id'] == c1['id'] for x in d['cases'])
     assert any('zqx_log_1.log' == x['name'] for x in d['files'])
     assert any(KEY in x['title'] for x in d['documents'])
-    print('OK  管理员搜索：案件 / 文档 / 附件名 均命中')
+    print('OK  管理员搜索：BUG / 文档 / 附件名 均命中')
 
     d = a.get(BASE + '/api/search', params={'q': 'zqx_log'}).json()
     assert all('zqx_log' in x['name'].lower() for x in d['files']) and d['files']
@@ -66,19 +66,19 @@ def main():
     db = b.get(BASE + '/api/search', params={'q': KEY}).json()
     assert db['total']['cases'] == 0 and db['total']['files'] == 0
     assert db['total']['documents'] >= 1, '知识库文档对所有登录用户可见'
-    print('OK  普通用户：无权限案件/附件不出现；知识库文档可搜')
+    print('OK  普通用户：无权限BUG/附件不出现；知识库文档可搜')
 
-    bcase = mk_case(b, KEY + ' B 的案件 ' + suffix, 'demo3')
+    bcase = mk_case(b, KEY + ' B 的BUG ' + suffix, 'demo3')
     db = b.get(BASE + '/api/search', params={'q': KEY}).json()
     assert any(x['id'] == bcase['id'] for x in db['cases'])
     assert not any(x['id'] == c1['id'] for x in db['cases'])
-    print('OK  普通用户只搜到自己案件')
+    print('OK  普通用户只搜到自己BUG')
 
     a.post(BASE + '/api/admin/projects/demo/members', json={'username': 'gs_user_' + suffix}).raise_for_status()
     db = b.get(BASE + '/api/search', params={'q': KEY}).json()
     assert any(x['id'] == c1['id'] for x in db['cases'])
     assert any(x['name'] == 'zqx_log_1.log' for x in db['files'])
-    print('OK  加入项目成员后可搜到项目案件与附件')
+    print('OK  加入项目成员后可搜到项目BUG与附件')
 
     assert a.get(BASE + '/api/search', params={'q': ''}).status_code == 400
     d = a.get(BASE + '/api/search', params={'q': KEY, 'limit': 1}).json()

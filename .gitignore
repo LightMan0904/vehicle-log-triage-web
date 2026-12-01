@@ -1,4 +1,4 @@
-# 本地数据（含 API Key、案件日志），不要提交
+# 本地数据（含 API Key、BUG 日志），不要提交
 data/
 cases/
 tests/_data/

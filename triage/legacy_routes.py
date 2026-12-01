@@ -170,12 +170,12 @@ def can_edit_case(case, username):
 
 def require_view(case, username):
     if not can_view_case(case, username):
-        raise HTTPException(403, '无权访问该案件')
+        raise HTTPException(403, '无权访问该BUG')
 
 
 def require_edit(case, username):
     if not can_edit_case(case, username):
-        raise HTTPException(403, '只有案件负责人或管理员可以操作该案件')
+        raise HTTPException(403, '只有BUG负责人或管理员可以操作该BUG')
 
 
 def audit(request, actor, action, target_type=None, target_id=None, detail=None):
@@ -239,7 +239,7 @@ def notify_case_status(case, actor, old_status, new_status):
     for u in case_recipients(case):
         if u == actor:
             continue
-        push_user_notification(u, 'status', '案件状态变更：%s' % (case.get('title') or case.get('id')),
+        push_user_notification(u, 'status', 'BUG状态变更：%s' % (case.get('title') or case.get('id')),
                                '%s → %s（%s）' % (STATUS_LABELS.get(old_status, old_status),
                                                  STATUS_LABELS.get(new_status, new_status), actor),
                                case.get('id'))
@@ -249,7 +249,7 @@ def notify_case_comment(case, actor, content):
     for u in case_recipients(case):
         if u == actor:
             continue
-        push_user_notification(u, 'comment', '案件有新评论：%s' % (case.get('title') or case.get('id')),
+        push_user_notification(u, 'comment', 'BUG有新评论：%s' % (case.get('title') or case.get('id')),
                                '%s：%s' % (actor, content[:80]), case.get('id'))
 
 
@@ -316,6 +316,11 @@ def _normalize_case(c):
     c.setdefault('active_analysis', None)
     c.setdefault('version_text', '')
     c.setdefault('logs', [])
+    c.setdefault('chat', [])
+    c.setdefault('located', False)
+    c.setdefault('located_at', None)
+    c.setdefault('located_by', None)
+    c.setdefault('report', None)
     c.setdefault('analysis_profile', pipeline.profile_for_case(c))
     if c.get('status') not in STATUS_LABELS:
         c['status'] = 'created'
@@ -332,7 +337,7 @@ def load_case(cid):
     if not c:
         p = os.path.join(case_dir(cid), 'case.json')
         if not os.path.exists(p):
-            raise HTTPException(404, '案件不存在')
+            raise HTTPException(404, 'BUG不存在')
         c = load_json(p, {})
     return _normalize_case(c)
 
@@ -1327,9 +1332,9 @@ def export_cases(request: Request, q: str = '', project: str = '', module: str =
     from openpyxl.utils import get_column_letter
     wb = Workbook()
     ws = wb.active
-    ws.title = '问题案件'
-    headers = ['案件ID', '标题', '项目', '模块', '问题时间', '时间口径', '分级', '状态',
-               '负责人', '当前指派', '创建时间', '更新时间', '关联案件', '合并状态',
+    ws.title = '问题BUG'
+    headers = ['BUGID', '标题', '项目', '模块', '问题时间', '时间口径', '分级', '状态',
+               '负责人', '当前指派', '创建时间', '更新时间', '关联BUG', '合并状态',
                '输入tokens', '输出tokens', '结论/定界']
     ws.append(headers)
     thin = Side(style='thin', color='C9C9C9')
@@ -1345,7 +1350,7 @@ def export_cases(request: Request, q: str = '', project: str = '', module: str =
         if b.get('merged_into'):
             merge_state = '已合并到 %s' % b['merged_into']
         elif b.get('merged_from'):
-            merge_state = '含 %d 个合并案件' % len(b['merged_from'])
+            merge_state = '含 %d 个合并BUG' % len(b['merged_from'])
         else:
             merge_state = '无'
         ws.append([b['id'], b['title'], b.get('project') or '', b.get('module') or '',
@@ -1410,7 +1415,7 @@ async def create_case(request: Request):
         'deleted_at': None,
         'deleted_by': None,
         'status': 'created',
-        'status_history': [{'from': None, 'to': 'created', 'by': username, 'at': now_str(), 'reason': '创建案件'}],
+        'status_history': [{'from': None, 'to': 'created', 'by': username, 'at': now_str(), 'reason': '创建BUG'}],
         'events': [],
         'comments': [],
         'analysis_ids': [],
@@ -1437,11 +1442,11 @@ async def update_case(cid: str, request: Request):
     case = load_case(cid)
     require_edit(case, username)
     if case.get('deleted_at'):
-        raise HTTPException(400, '案件已删除，请先恢复')
+        raise HTTPException(400, 'BUG已删除，请先恢复')
     if case.get('status') == 'analyzing':
         raise HTTPException(409, '分析中不能编辑，请先取消分析')
     if 'version' in body and int(body['version']) != int(case.get('version') or 0):
-        raise HTTPException(409, '案件已被他人修改，请刷新后重试')
+        raise HTTPException(409, 'BUG已被他人修改，请刷新后重试')
     if 'event_time' in body and body['event_time'] is not None:
         raw_time = str(body['event_time']).strip()
         canon = timeutil.canonical_event_time(raw_time)
@@ -1488,7 +1493,7 @@ async def assign_case(cid: str, request: Request):
     case = load_case(cid)
     require_edit(case, username)
     if case.get('deleted_at'):
-        raise HTTPException(400, '案件已删除')
+        raise HTTPException(400, 'BUG已删除')
     if case.get('status') == 'analyzing':
         raise HTTPException(409, '分析中不能指派')
 
@@ -1499,7 +1504,7 @@ async def assign_case(cid: str, request: Request):
     result = mutate_case(cid, fn)
     audit(request, username, 'case_assign', 'case', cid, {'assignee': target})
     if target != username:
-        push_user_notification(target, 'assign', '你被指派了案件：%s' % (result.get('title') or cid),
+        push_user_notification(target, 'assign', '你被指派了BUG：%s' % (result.get('title') or cid),
                                '来自 %s' % username, cid)
     return result
 
@@ -1558,7 +1563,7 @@ async def set_status(cid: str, request: Request):
     case = load_case(cid)
     require_edit(case, username)
     if case.get('deleted_at'):
-        raise HTTPException(400, '案件已删除')
+        raise HTTPException(400, 'BUG已删除')
     if target not in MANUAL_TARGETS:
         raise HTTPException(400, '不允许手动设置为 %s' % target)
     cur = case.get('status')
@@ -1586,7 +1591,7 @@ async def upload(cid: str, req: Request, name: str):
     case = load_case(cid)
     require_edit(case, username)
     if case.get('deleted_at'):
-        raise HTTPException(400, '案件已删除')
+        raise HTTPException(400, 'BUG已删除')
     if not name or '/' in name or '\\' in name or name in ('.', '..'):
         raise HTTPException(400, 'bad file name')
     files = case.get('files') or []
@@ -1632,7 +1637,7 @@ def delete_file(cid: str, request: Request, name: str):
     case = load_case(cid)
     require_edit(case, username)
     if case.get('deleted_at'):
-        raise HTTPException(400, '案件已删除')
+        raise HTTPException(400, 'BUG已删除')
     if not any(x['name'] == name for x in case.get('files') or []):
         raise HTTPException(404, '文件不存在')
     raw = os.path.join(case_dir(cid), 'raw', name)
@@ -1749,7 +1754,7 @@ async def add_comment(cid: str, request: Request):
     case = load_case(cid)
     require_view(case, username)
     if case.get('deleted_at'):
-        raise HTTPException(400, '案件已删除')
+        raise HTTPException(400, 'BUG已删除')
 
     def fn(c):
         c.setdefault('comments', []).append({
@@ -1776,7 +1781,7 @@ def preprocess(cid: str, request: Request):
     case = load_case(cid)
     require_edit(case, username)
     if case.get('deleted_at'):
-        raise HTTPException(400, '案件已删除')
+        raise HTTPException(400, 'BUG已删除')
     if case.get('status') == 'analyzing':
         raise HTTPException(409, '分析中不能重新预处理')
 
@@ -1816,7 +1821,7 @@ def _watchdog(cid, aid, started):
         try:
             c = load_case(cid)
         except HTTPException:
-            update_analysis(cid, aid, status='error', finished_at=now_str(), error='案件已删除')
+            update_analysis(cid, aid, status='error', finished_at=now_str(), error='BUG已删除')
             return
         if c.get('active_analysis') != aid:
             return
@@ -1837,7 +1842,8 @@ def _watchdog(cid, aid, started):
             return
 
 
-def _analyze_worker(cid, settings, aid, started, knowledge_text='', profile=None):
+def _analyze_worker(cid, settings, aid, started, knowledge_text='', profile=None,
+                    user_context='', chat_message_id=None):
     acquired = False
     prog = {'phase': 'queued', 'message': '排队中…', 'text': '', 'reasoning': '', 'last': 0.0}
 
@@ -1908,10 +1914,11 @@ def _analyze_worker(cid, settings, aid, started, knowledge_text='', profile=None
         else:
             result, usage, _ = pipeline.analyze(case, settings, case_dir(cid), knowledge_text=knowledge_text,
                                                 deadline=started + pipeline.ANALYZE_TIMEOUT_SEC,
-                                                profile=profile, progress_cb=progress_cb)
+                                                profile=profile, progress_cb=progress_cb,
+                                                user_context=user_context)
         c = load_case(cid)
         if c.get('deleted_at'):
-            update_analysis(cid, aid, status='cancelled', finished_at=now_str(), error='案件已删除')
+            update_analysis(cid, aid, status='cancelled', finished_at=now_str(), error='BUG已删除')
             return
         if c.get('active_analysis') != aid:
             update_analysis(cid, aid, status='cancelled', finished_at=now_str(), error='已取消或超时')
@@ -1934,6 +1941,15 @@ def _analyze_worker(cid, settings, aid, started, knowledge_text='', profile=None
                 c2.setdefault('status_history', []).append(
                     {'from': 'analyzing', 'to': 'done', 'by': 'system', 'at': now_str(), 'reason': '分析完成'})
             c2.setdefault('analysis_ids', []).append(aid)
+            if chat_message_id:
+                summary = (result.get('summary')
+                           or (result.get('boundary') or {}).get('conclusion') or '分析完成')
+                c2.setdefault('chat', []).append({
+                    'id': secrets.token_hex(6), 'role': 'assistant',
+                    'content': summary[:2000], 'at': now_str(), 'by': 'system',
+                    'analysis_id': aid,
+                })
+                c2['chat'] = (c2.get('chat') or [])[-100:]
             add_event(c2, 'system', 'analyze_done', analysis_id=aid,
                       tokens=usage.get('prompt_tokens', 0) + usage.get('completion_tokens', 0))
         updated = mutate_case(cid, fn)
@@ -1987,29 +2003,14 @@ def _analyze_worker(cid, settings, aid, started, knowledge_text='', profile=None
             _analyze_sem.release()
 
 
-@app.post('/api/cases/{cid}/analyze')
-async def analyze(cid: str, request: Request):
-    username = require_user(request)
+def _start_analysis(cid, username, profile=None, user_context='', chat_message_id=None):
+    """Shared validation/launch used by /analyze and /chat."""
     case = load_case(cid)
     require_edit(case, username)
     if case.get('deleted_at'):
-        raise HTTPException(400, '案件已删除')
-    try:
-        body = await request.json()
-    except Exception:
-        body = {}
-    mode = body.get('output_mode') if isinstance(body, dict) else None
-    if mode in ('lite', 'full'):
-        case['output_mode'] = mode
-    profile = None
-    if isinstance(body, dict) and body.get('profile'):
-        p = str(body.get('profile')).strip().lower()
-        if p in pipeline.PROFILES:
-            profile = p
-    if not profile:
-        profile = pipeline.profile_for_case(case)
-    if mode not in ('lite', 'full'):
-        case['output_mode'] = 'full' if profile in ('p1', 'p0') else 'lite'
+        raise HTTPException(400, 'BUG 已删除')
+    profile = profile if profile in pipeline.PROFILES else pipeline.profile_for_case(case)
+    case['output_mode'] = 'full'
     case['analysis_profile'] = profile
     if not case.get('files'):
         raise HTTPException(400, '请先上传日志文件')
@@ -2036,33 +2037,200 @@ async def analyze(cid: str, request: Request):
     except Exception:
         pass
     save_analysis(cid, {
-        'id': aid, 'case_id': cid, 'mode': case.get('output_mode') or 'lite',
-        'profile': profile,
+        'id': aid, 'case_id': cid, 'mode': 'full', 'profile': profile,
         'provider': settings.get('provider'), 'model': settings.get('model'),
         'status': 'running', 'created_by': username, 'started_at': now_str(),
         'finished_at': None, 'duration_ms': None, 'usage': None, 'error': None,
         'result': None, 'case_version': case.get('version'),
         'knowledge_docs': used_docs,
+        'user_context': (user_context or '')[:4000],
+        'chat_message_id': chat_message_id,
     })
 
     def fn(c):
-        c['output_mode'] = case.get('output_mode') or 'lite'
+        c['output_mode'] = 'full'
         c['analysis_profile'] = profile
         c['active_analysis'] = aid
+        # A fresh analysis invalidates the previous "located" confirmation/report.
+        if c.get('located') or c.get('report'):
+            c['located'] = False
+            c['located_at'] = None
+            c['located_by'] = None
+            c['report'] = None
+            add_event(c, 'system', 'locate_reset', reason='新一轮分析，重置定位确认')
         if not lifecycle:
             c['status'] = 'analyzing'
             c['error'] = None
-        add_event(c, username, 'analyze_start', mode=c['output_mode'], profile=profile,
-                  analysis_id=aid)
+        if chat_message_id:
+            for msg in c.get('chat') or []:
+                if msg.get('id') == chat_message_id:
+                    msg['analysis_id'] = aid
+                    break
+        add_event(c, username, 'analyze_start', mode='full', profile=profile,
+                  analysis_id=aid, chat_message_id=chat_message_id)
     mutate_case(cid, fn)
-    threading.Thread(target=_analyze_worker, args=(cid, dict(settings), aid, started, knowledge_text, profile), daemon=True).start()
+    threading.Thread(target=_analyze_worker,
+                     args=(cid, dict(settings), aid, started, knowledge_text, profile,
+                           user_context, chat_message_id), daemon=True).start()
     threading.Thread(target=_watchdog, args=(cid, aid, started), daemon=True).start()
-    audit(request, username, 'case_analyze', 'case', cid,
-          {'mode': case.get('output_mode'), 'profile': profile, 'analysis_id': aid,
-           'provider': settings.get('provider'),
-           'model': settings.get('model'), 'knowledge_docs': [d['id'] for d in used_docs]})
     return {'ok': True, 'status': 'analyzing', 'analysis_id': aid, 'profile': profile,
-            'lifecycle': lifecycle}
+            'lifecycle': lifecycle, 'mode': 'full',
+            'provider': settings.get('provider'), 'model': settings.get('model'),
+            'knowledge_docs': used_docs}
+
+
+@app.post('/api/cases/{cid}/analyze')
+async def analyze(cid: str, request: Request):
+    username = require_user(request)
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    profile = None
+    if isinstance(body, dict) and body.get('profile'):
+        p = str(body.get('profile')).strip().lower()
+        if p in pipeline.PROFILES:
+            profile = p
+    result = _start_analysis(cid, username, profile=profile)
+    audit(request, username, 'case_analyze', 'case', cid,
+          {'profile': result.get('profile'), 'analysis_id': result.get('analysis_id'),
+           'provider': result.get('provider'), 'model': result.get('model'),
+           'knowledge_docs': [d.get('id') for d in result.get('knowledge_docs') or []]})
+    return result
+
+
+@app.get('/api/cases/{cid}/chat')
+def get_chat(cid: str, request: Request):
+    username = require_user(request)
+    case = load_case(cid)
+    require_view(case, username)
+    return {'messages': case.get('chat') or []}
+
+
+@app.post('/api/cases/{cid}/chat')
+async def post_chat(cid: str, request: Request):
+    username = require_user(request)
+    case = load_case(cid)
+    require_edit(case, username)
+    if case.get('deleted_at'):
+        raise HTTPException(400, 'BUG 已删除')
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    text = (body.get('message') or '').strip() if isinstance(body, dict) else ''
+    if not text:
+        raise HTTPException(400, '请输入补充信息或定位方向')
+    if len(text) > 2000:
+        raise HTTPException(400, '补充信息过长（上限 2000 字）')
+    files = body.get('files') if isinstance(body, dict) else None
+    files = [str(x) for x in files if str(x).strip()] if isinstance(files, list) else []
+    known = {f['name'] for f in case.get('files', [])}
+    unknown = [x for x in files if x not in known]
+    if unknown:
+        raise HTTPException(400, '文件不在该 BUG 的附件中：%s' % ', '.join(unknown[:5]))
+    if case.get('active_analysis') or case['status'] == 'analyzing':
+        raise HTTPException(409, '正在分析中，请等待本轮结束后再补充')
+    msg = {'id': secrets.token_hex(6), 'role': 'user', 'content': text, 'at': now_str(),
+           'by': username, 'files': files}
+
+    def fn(c):
+        c.setdefault('chat', []).append(msg)
+        c['chat'] = (c.get('chat') or [])[-100:]
+        add_event(c, username, 'chat', role='user', files=files)
+    mutate_case(cid, fn)
+    # New/changed materials: re-run deterministic preprocess before analysis.
+    try:
+        case = load_case(cid)
+        pre = case.get('preprocess') or {}
+        if files or not pre.get('window'):
+            info = pipeline.preprocess(case, user_settings(username), case_dir(cid))
+
+            def done(c):
+                c['preprocess'] = info
+                c['status'] = 'preprocessed'
+                add_event(c, username, 'preprocess_done', window=info.get('window'),
+                          evidence_chars=info.get('evidence_chars'))
+            mutate_case(cid, done)
+    except pipeline.PreprocessError as e:
+        raise HTTPException(400, str(e))
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(500, '重新预处理失败：%s' % e)
+    case = load_case(cid)
+    prev = case.get('result') or {}
+    prev_conclusion = (prev.get('boundary') or {}).get('conclusion') or prev.get('summary') or ''
+    user_context = ''
+    if prev_conclusion:
+        user_context += '上一轮分析结论：%s\n' % prev_conclusion[:1500]
+    user_context += '用户补充/定位方向：' + text
+    if files:
+        user_context += '\n用户指定/补充的文件：' + ', '.join(files)
+    result = _start_analysis(cid, username, profile='auto', user_context=user_context,
+                             chat_message_id=msg['id'])
+    audit(request, username, 'case_chat', 'case', cid,
+          {'analysis_id': result.get('analysis_id'), 'files': files,
+           'message_chars': len(text)})
+    return {'ok': True, 'chat_message_id': msg['id'],
+            'analysis_id': result.get('analysis_id'), 'profile': result.get('profile'),
+            'status': 'analyzing'}
+
+
+@app.post('/api/cases/{cid}/locate')
+async def locate(cid: str, request: Request):
+    username = require_user(request)
+    case = load_case(cid)
+    require_edit(case, username)
+    if case.get('deleted_at'):
+        raise HTTPException(400, 'BUG 已删除')
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    confirmed = bool(body.get('confirmed', True)) if isinstance(body, dict) else True
+
+    def fn(c):
+        c['located'] = confirmed
+        c['located_at'] = now_str() if confirmed else None
+        c['located_by'] = username if confirmed else None
+        if not confirmed:
+            c['report'] = None
+        add_event(c, username, 'locate_confirm' if confirmed else 'locate_undo')
+    updated = mutate_case(cid, fn)
+    audit(request, username, 'case_locate', 'case', cid, {'located': confirmed})
+    return {'ok': True, 'located': confirmed, 'located_at': updated.get('located_at'),
+            'located_by': updated.get('located_by')}
+
+
+@app.post('/api/cases/{cid}/report/build')
+def build_report(cid: str, request: Request):
+    username = require_user(request)
+    case = load_case(cid)
+    require_edit(case, username)
+    if case.get('deleted_at'):
+        raise HTTPException(400, 'BUG 已删除')
+    if not case.get('located'):
+        raise HTTPException(409, '请先确认定位方向，再生成分析报告')
+    r = result_for_source(case, 'effective')
+    if not r:
+        raise HTTPException(400, '还没有分析结果，无法生成报告')
+    md = _render_report_md(case, 'effective')
+    chats = [m for m in (case.get('chat') or []) if m.get('role') == 'user']
+    if chats:
+        md += '\n\n## 分析过程补充（AI 对话）\n'
+        md += '\n'.join('- %s（%s）：%s' % (m.get('at', ''), m.get('by', ''), m.get('content', ''))
+                        for m in chats[-10:])
+    report = {'md': md, 'generated_at': now_str(), 'generated_by': username,
+              'analysis_id': case.get('active_analysis') or ((case.get('analysis_ids') or [None])[-1])}
+
+    def fn(c):
+        c['report'] = report
+        add_event(c, username, 'report_generated')
+    mutate_case(cid, fn)
+    audit(request, username, 'case_report_build', 'case', cid,
+          {'chars': len(md), 'analysis_id': report['analysis_id']})
+    return {'ok': True, 'report': report}
 
 
 @app.get('/api/cases/{cid}/analyses')
@@ -2106,7 +2274,7 @@ async def edit_result(cid: str, request: Request):
     case = load_case(cid)
     require_edit(case, username)
     if case.get('deleted_at'):
-        raise HTTPException(400, '案件已删除')
+        raise HTTPException(400, 'BUG已删除')
     if not case.get('result'):
         raise HTTPException(400, '还没有分析结果，无法改稿')
     body = await request.json()
@@ -2227,13 +2395,13 @@ async def link_case(cid: str, request: Request):
     body = await request.json()
     target = (body.get('target') or '').strip()
     if target == cid:
-        raise HTTPException(400, '不能关联案件自身')
+        raise HTTPException(400, '不能关联BUG自身')
     case = load_case(cid)
     require_edit(case, username)
     other = load_case(target)
     require_view(other, username)
     if case.get('merged_into') or other.get('merged_into'):
-        raise HTTPException(400, '已合并的案件不能新增关联')
+        raise HTTPException(400, '已合并的BUG不能新增关联')
 
     def fn_a(c):
         links = c.setdefault('links', [])
@@ -2280,15 +2448,15 @@ async def merge_case(cid: str, request: Request):
     body = await request.json()
     target = (body.get('target') or '').strip()
     if target == cid:
-        raise HTTPException(400, '不能合并案件自身')
+        raise HTTPException(400, '不能合并BUG自身')
     master = load_case(cid)
     require_edit(master, username)
     child = load_case(target)
     require_edit(child, username)
     if master.get('merged_into'):
-        raise HTTPException(400, '主案件已被合并，不能作为合并目标')
+        raise HTTPException(400, '主BUG已被合并，不能作为合并目标')
     if child.get('merged_into'):
-        raise HTTPException(400, '该案件已被合并')
+        raise HTTPException(400, '该BUG已被合并')
     if cid in (child.get('merged_from') or []):
         raise HTTPException(400, '存在循环合并')
 
@@ -2315,7 +2483,7 @@ def unmerge_case(cid: str, request: Request):
     require_edit(case, username)
     master_id = case.get('merged_into')
     if not master_id:
-        raise HTTPException(400, '该案件未合并')
+        raise HTTPException(400, '该BUG未合并')
     if load_case(master_id):
         def fn_m(c):
             c['merged_from'] = [x for x in c.get('merged_from') or [] if x != cid]
@@ -2405,7 +2573,7 @@ def get_report_xlsx(cid: str, request: Request, source: str = 'effective'):
 
 DEFECT_HEADERS = ['标题', '项目', '模块', '设备版本', '问题时间', '时间口径', '分级', '状态',
                   '现象描述', '定界结论', '定界层', '归属方', '置信度', '分层定界',
-                  '疑似机制（待开发确认）', '待确认项', '关联案件', '合并状态', '附件清单', '案件ID']
+                  '疑似机制（待开发确认）', '待确认项', '关联BUG', '合并状态', '附件清单', 'BUGID']
 
 
 def defect_row(case, source='effective'):
@@ -2417,7 +2585,7 @@ def defect_row(case, source='effective'):
     if case.get('merged_into'):
         merge = '已合并到 %s' % case['merged_into']
     elif case.get('merged_from'):
-        merge = '含 %d 个合并案件' % len(case['merged_from'])
+        merge = '含 %d 个合并BUG' % len(case['merged_from'])
     else:
         merge = '无'
     return [case.get('title') or '', case.get('project') or '', case.get('module') or '',
@@ -2458,7 +2626,7 @@ def export_defect_batch(request: Request, ids: str = '', source: str = 'effectiv
     username = require_user(request)
     id_list = [x.strip() for x in (ids or '').split(',') if x.strip()][:100]
     if not id_list:
-        raise HTTPException(400, '没有选择案件')
+        raise HTTPException(400, '没有选择BUG')
     rows, skipped = [], []
     for cid in id_list:
         try:
@@ -2480,7 +2648,7 @@ def export_batch_reports(request: Request, ids: str = '', source: str = 'effecti
     username = require_user(request)
     id_list = [x.strip() for x in (ids or '').split(',') if x.strip()][:100]
     if not id_list:
-        raise HTTPException(400, '没有选择案件')
+        raise HTTPException(400, '没有选择BUG')
     source = 'ai' if source == 'ai' else 'effective'
     items, skipped = [], []
     buf = io.BytesIO()
@@ -2489,7 +2657,7 @@ def export_batch_reports(request: Request, ids: str = '', source: str = 'effecti
             try:
                 case = load_case(cid)
             except HTTPException:
-                skipped.append({'id': cid, 'reason': '案件不存在'})
+                skipped.append({'id': cid, 'reason': 'BUG不存在'})
                 continue
             if not can_view_case(case, username):
                 skipped.append({'id': cid, 'reason': '无权限'})
@@ -2521,7 +2689,7 @@ async def batch_assign(request: Request):
     ids = [str(x) for x in (body.get('ids') or [])][:100]
     target = (body.get('assignee') or '').strip()
     if not ids:
-        raise HTTPException(400, '没有选择案件')
+        raise HTTPException(400, '没有选择BUG')
     if target not in load_users():
         raise HTTPException(400, '指派用户不存在')
     results = []
@@ -2530,7 +2698,7 @@ async def batch_assign(request: Request):
             case = load_case(cid)
             require_edit(case, username)
             if case.get('deleted_at'):
-                raise HTTPException(400, '案件已删除')
+                raise HTTPException(400, 'BUG已删除')
             if case.get('status') == 'analyzing':
                 raise HTTPException(409, '分析中不能指派')
 
@@ -2541,7 +2709,7 @@ async def batch_assign(request: Request):
 
             mutate_case(cid, fn)
             if target != username:
-                push_user_notification(target, 'assign', '你被指派了案件：%s' % (case.get('title') or cid),
+                push_user_notification(target, 'assign', '你被指派了BUG：%s' % (case.get('title') or cid),
                                        '来自 %s（批量）' % username, cid)
             audit(request, username, 'case_assign', 'case', cid, {'assignee': target, 'batch': True})
             results.append({'id': cid, 'ok': True})
@@ -2562,7 +2730,7 @@ async def batch_status(request: Request):
     target = body.get('status')
     reason = (body.get('reason') or '').strip()
     if not ids:
-        raise HTTPException(400, '没有选择案件')
+        raise HTTPException(400, '没有选择BUG')
     if target not in MANUAL_TARGETS:
         raise HTTPException(400, '不允许批量设置为 %s' % target)
     results = []
@@ -2571,7 +2739,7 @@ async def batch_status(request: Request):
             case = load_case(cid)
             require_edit(case, username)
             if case.get('deleted_at'):
-                raise HTTPException(400, '案件已删除')
+                raise HTTPException(400, 'BUG已删除')
             cur = case.get('status')
             if cur == 'analyzing':
                 raise HTTPException(409, '分析中不能变更状态')

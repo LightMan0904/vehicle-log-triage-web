@@ -43,9 +43,9 @@ def main():
     a.post(BASE + '/api/auth/register', json={'username': 'lk_admin_' + suffix, 'password': '123456'}).raise_for_status()
     b.post(BASE + '/api/auth/register', json={'username': 'lk_user_' + suffix, 'password': '123456'}).raise_for_status()
 
-    c1 = mk_case(a, '主案件 A')
-    c2 = mk_case(a, '相关案件 B')
-    c3 = mk_case(a, '重复案件 C')
+    c1 = mk_case(a, '主BUG A')
+    c2 = mk_case(a, '相关BUG B')
+    c3 = mk_case(a, '重复BUG C')
 
     # ---- links ----
     a.post(BASE + '/api/cases/%s/links' % c1['id'], json={'target': c2['id']}).raise_for_status()
@@ -69,25 +69,25 @@ def main():
     child = a.get(BASE + '/api/cases/%s' % c3['id']).json()
     assert c3['id'] in master['merged_from']
     assert child['merged_into'] == c1['id']
-    print('OK  合并：主案件 merged_from / 子案件 merged_into')
+    print('OK  合并：主BUG merged_from / 子BUG merged_into')
 
     listed = a.get(BASE + '/api/cases', params={'page_size': 100}).json()
     assert c3['id'] not in {x['id'] for x in listed['items']}
     assert c1['id'] in {x['id'] for x in listed['items']}
-    assert a.get(BASE + '/api/cases', params={'q': '重复案件 C'}).json()['total'] == 0
-    print('OK  已合并案件默认从列表/搜索隐藏（详情仍可访问）')
+    assert a.get(BASE + '/api/cases', params={'q': '重复BUG C'}).json()['total'] == 0
+    print('OK  已合并BUG默认从列表/搜索隐藏（详情仍可访问）')
 
     assert a.post(BASE + '/api/cases/%s/merge' % c1['id'], json={'target': c3['id']}).status_code == 400
     a.post(BASE + '/api/cases/%s/unmerge' % c3['id']).raise_for_status()
     assert a.get(BASE + '/api/cases/%s' % c3['id']).json()['merged_into'] is None
     assert a.get(BASE + '/api/cases/%s' % c1['id']).json()['merged_from'] == []
-    assert a.get(BASE + '/api/cases', params={'q': '重复案件 C'}).json()['total'] == 1
+    assert a.get(BASE + '/api/cases', params={'q': '重复BUG C'}).json()['total'] == 1
     print('OK  取消合并后恢复列表可见')
 
     a.post(BASE + '/api/cases/%s/merge' % c1['id'], json={'target': c2['id']}).raise_for_status()
     assert a.post(BASE + '/api/cases/%s/merge' % c2['id'], json={'target': c1['id']}).status_code == 400
     assert a.post(BASE + '/api/cases/%s/links' % c1['id'], json={'target': 'no-such-case'}).status_code == 404
-    print('OK  已合并案件不可再作主案件 / 不存在目标 404')
+    print('OK  已合并BUG不可再作主BUG / 不存在目标 404')
 
     logs = a.get(BASE + '/api/admin/audit', params={'limit': 200}).json()
     actions = {x['action'] for x in logs}

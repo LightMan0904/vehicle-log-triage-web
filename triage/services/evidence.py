@@ -311,7 +311,7 @@ def build_evidence(case, case_dir, window='', settings=None, max_total_chars=Non
         dt = event_dt[0]
         event_sec = dt.hour * 3600 + dt.minute * 60 + dt.second
     header = (
-        '## 案件\n标题：%s\n时间：%s（%s）\n时间窗：%s\n项目：%s\n模块：%s\n版本：%s\n分级：%s\n现象：%s\n'
+        '## BUG\n标题：%s\n时间：%s（%s）\n时间窗：%s\n项目：%s\n模块：%s\n版本：%s\n分级：%s\n现象：%s\n'
         % (case.get('title', ''), case.get('event_time', ''), case.get('time_type', 'pc'), window,
            case.get('project', '-'), case.get('module', '-'), case.get('version', '-'),
            case.get('grade', 'P1'), case.get('symptom', '')))

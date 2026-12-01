@@ -75,7 +75,7 @@ def main():
     assert any(x['key'] == 'done' and x['count'] == 1 for x in s['cases_by_status'])
     assert any(x['key'] == 'P2' and x['count'] == 1 for x in s['cases_by_grade'])
     assert any(x['key'] == 'demo' and x['count'] == 3 for x in s['cases_by_project'])
-    print('OK  管理员统计：案件 3 / 分析 1 / 成功率 100%% / 知识库引用 1')
+    print('OK  管理员统计：BUG 3 / 分析 1 / 成功率 100%% / 知识库引用 1')
 
     s7 = a.get(BASE + '/api/stats', params={'days': 7}).json()
     assert s7['cases_total'] == 3 and len(s7['daily']) == 7

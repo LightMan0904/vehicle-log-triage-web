@@ -43,15 +43,15 @@ def main():
     a.post(BASE + '/api/auth/register', json={'username': 'bt_admin_' + suffix, 'password': '123456'}).raise_for_status()
     b.post(BASE + '/api/auth/register', json={'username': 'bt_user_' + suffix, 'password': '123456'}).raise_for_status()
 
-    c1 = mk_case(a, '批量案件一 ' + suffix)
-    c2 = mk_case(a, '批量案件二 ' + suffix)
-    c3 = mk_case(a, '批量案件三 ' + suffix)
+    c1 = mk_case(a, '批量BUG一 ' + suffix)
+    c2 = mk_case(a, '批量BUG二 ' + suffix)
+    c3 = mk_case(a, '批量BUG三 ' + suffix)
 
     # regression: several cases with the same (Chinese-only) title in one second must not collide
-    same = [mk_case(a, '重名案件 ' + suffix) for _ in range(5)]
+    same = [mk_case(a, '重名BUG ' + suffix) for _ in range(5)]
     same_ids = [x['id'] for x in same]
     assert len(set(same_ids)) == 5, 'case id collision: %s' % same_ids
-    print('OK  同一秒创建同名案件不冲突（ID 唯一）')
+    print('OK  同一秒创建同名BUG不冲突（ID 唯一）')
 
     # c1 -> done (mock analysis) so batch status dev_confirm is legal for it
     log = ('[10:00:01:000]2026-01-01 10:00:00 INFO boot\n'
@@ -73,7 +73,7 @@ def main():
     assert r['ok'] == 2, r
     assert a.get(BASE + '/api/cases/%s' % c2['id']).json()['assignee'] == 'bt_user_' + suffix
     assert a.get(BASE + '/api/cases/%s' % c3['id']).json()['assignee'] == 'bt_user_' + suffix
-    print('OK  批量指派 2 个案件')
+    print('OK  批量指派 2 个BUG')
 
     assert a.post(BASE + '/api/batch/assign', json={'ids': [c1['id']], 'assignee': 'no-such-user'}).status_code == 400
     rb = b.post(BASE + '/api/batch/assign', json={'ids': [c1['id']], 'assignee': 'bt_user_' + suffix}).json()
@@ -95,14 +95,14 @@ def main():
     assert r.status_code == 200 and 'text/csv' in r.headers.get('content-type', '')
     lines = [x for x in r.content.decode('utf-8-sig').splitlines() if x.strip()]
     assert len(lines) == 3, len(lines)
-    assert '批量案件一' in lines[1] or '批量案件一' in lines[2]
+    assert '批量BUG一' in lines[1] or '批量BUG一' in lines[2]
     print('OK  批量导出缺陷单（表头 + 2 行）')
 
     rb = b.get(BASE + '/api/batch/defect.csv', params={'ids': c1['id']})
     assert rb.status_code == 200
     lines_b = [x for x in rb.content.decode('utf-8-sig').splitlines() if x.strip()]
-    assert len(lines_b) == 1, '无权限案件应被跳过'
-    print('OK  批量缺陷单按可见性跳过无权限案件')
+    assert len(lines_b) == 1, '无权限BUG应被跳过'
+    print('OK  批量缺陷单按可见性跳过无权限BUG')
 
     logs = a.get(BASE + '/api/admin/audit', params={'limit': 200}).json()
     actions = {x['action'] for x in logs}

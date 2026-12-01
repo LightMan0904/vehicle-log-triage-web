@@ -61,7 +61,7 @@ def main():
     assert all(x['id'] != c1['id'] for x in items)
     assert items[0]['similarity'] > 0 and items[0]['matched']
     assert all(x['id'] != c3['id'] for x in items), 'unrelated case should not match'
-    print('OK  案件详情相似案件：Top1 = 0x55/GBK 相关案件（%s%%，匹配 %s）'
+    print('OK  BUG详情相似BUG：Top1 = 0x55/GBK 相关BUG（%s%%，匹配 %s）'
           % (items[0]['similarity'], items[0]['matched'][:3]))
 
     r = a.post(BASE + '/api/similar', json={
@@ -69,12 +69,12 @@ def main():
         'symptom': '平台下发升级任务后下载没有开始，0x55 gbk 解析失败',
     }).json()['items']
     assert {x['id'] for x in r} >= {c1['id'], c2['id']}, r
-    print('OK  新建页查重：命中 %d 个历史案件' % len(r))
+    print('OK  新建页查重：命中 %d 个历史BUG' % len(r))
 
     rb = b.post(BASE + '/api/similar', json={'title': 'OTA 0x55 GBK', 'symptom': 'payload parse fail'}).json()['items']
     assert rb == [], rb
     assert b.get(BASE + '/api/cases/%s/similar' % c1['id']).status_code == 403
-    print('OK  无权限案件不可查询相似 / 非成员查重为空')
+    print('OK  无权限BUG不可查询相似 / 非成员查重为空')
 
     a.post(BASE + '/api/admin/projects/demo/members', json={'username': 'sim_user_' + suffix}).raise_for_status()
     rb = b.post(BASE + '/api/similar', json={'title': 'OTA 0x55 GBK', 'symptom': 'payload parse fail'}).json()['items']

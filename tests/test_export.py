@@ -42,7 +42,7 @@ def main():
         'grade': 'P1', 'output_mode': 'lite',
     }).json()
     c2 = a.post(BASE + '/api/cases', json={
-        'title': '重复案件 ' + suffix, 'event_time': '2026-01-01 10:01:00',
+        'title': '重复BUG ' + suffix, 'event_time': '2026-01-01 10:01:00',
         'time_type': 'pc', 'project': 'demo', 'module': 'OTA', 'symptom': '同问题重复记录',
         'grade': 'P2', 'output_mode': 'lite',
     }).json()
@@ -79,10 +79,10 @@ def main():
     assert r.status_code == 200
     assert 'text/csv' in r.headers.get('content-type', '')
     text = r.content.decode('utf-8-sig')
-    for need in ('标题', '现象描述', '定界结论', '关联案件', '合并状态', '附件清单'):
+    for need in ('标题', '现象描述', '定界结论', '关联BUG', '合并状态', '附件清单'):
         assert need in text, 'missing column ' + need
     assert 'OTA 升级不下载' in text and 'demo.log' in text
-    assert c2['id'] in text and '含 1 个合并案件' in text
+    assert c2['id'] in text and '含 1 个合并BUG' in text
     assert b.get(BASE + '/api/cases/%s/defect.csv' % cid).status_code == 403
     a.post(BASE + '/api/admin/projects/demo/members', json={'username': 'ex_user_' + suffix}).raise_for_status()
     assert b.get(BASE + '/api/cases/%s/defect.csv' % cid).status_code == 200

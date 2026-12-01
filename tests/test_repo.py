@@ -53,7 +53,7 @@ try:
     repo.put_case(c)
     assert repo.get_case('legacy-1')['title'] == 'edited'
     assert len(repo.all_cases()) == 1
-    print('OK  案件 upsert / 读取')
+    print('OK  BUG upsert / 读取')
 
     repo.put_analysis({'id': 'a-2', 'case_id': 'legacy-1', 'mode': 'full', 'status': 'done',
                        'started_at': '2026-01-02 10:00:00', 'result': {}})
@@ -71,7 +71,7 @@ try:
 
     repo.delete_case('legacy-1')
     assert repo.get_case('legacy-1') is None and not repo.list_analyses('legacy-1')
-    print('OK  案件删除（级联分析记录）')
+    print('OK  BUG删除（级联分析记录）')
 
     repo.add_audit('alice', 'login', ip='127.0.0.1')
     repo.add_audit('alice', 'case_update', 'case', 'legacy-1', detail='{"title":"x"}')

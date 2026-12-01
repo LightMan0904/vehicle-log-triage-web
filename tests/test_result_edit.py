@@ -44,7 +44,7 @@ def main():
     a.post(BASE + '/api/auth/register', json={'username': 're_admin_' + suffix, 'password': '123456'}).raise_for_status()
     b.post(BASE + '/api/auth/register', json={'username': 're_user_' + suffix, 'password': '123456'}).raise_for_status()
 
-    case = mk_case(a, '改稿测试案件 ' + suffix)
+    case = mk_case(a, '改稿测试BUG ' + suffix)
     cid = case['id']
     log = ('[10:00:01:000]2026-01-01 10:00:00 INFO boot\n'
            '[10:00:02:000]2026-01-01 10:00:01 WARN payload parse fail msgId=0x55\n').encode()
@@ -98,9 +98,9 @@ def main():
     print('OK  六字段 xlsx 导出正常（含人工定稿）')
 
     # no-result case cannot be edited
-    c2 = mk_case(a, '无结果案件 ' + suffix)
+    c2 = mk_case(a, '无结果BUG ' + suffix)
     assert a.patch(BASE + '/api/cases/%s/result' % c2['id'], json=manual).status_code == 400
-    print('OK  无分析结果的案件拒绝改稿（400）')
+    print('OK  无分析结果的BUG拒绝改稿（400）')
 
     assert a.delete(BASE + '/api/cases/%s/result/manual' % cid).status_code == 200
     c = a.get(BASE + '/api/cases/%s' % cid).json()

@@ -48,7 +48,7 @@ def main():
     a.post(BASE + '/api/auth/register', json={'username': 'bk_admin_' + suffix, 'password': '123456'}).raise_for_status()
     b.post(BASE + '/api/auth/register', json={'username': 'bk_user_' + suffix, 'password': '123456'}).raise_for_status()
 
-    c1 = mk_case(a, '备份前案件 ' + suffix)
+    c1 = mk_case(a, '备份前BUG ' + suffix)
     a.post(BASE + '/api/knowledge', json={'title': '备份文档', 'project': 'demo',
                                           'content': '备份恢复测试文档 0x55'}).raise_for_status()
 
@@ -68,7 +68,7 @@ def main():
     assert b.get(BASE + '/api/admin/backup').status_code == 403
     print('OK  非管理员不能备份')
 
-    c2 = mk_case(a, '备份后案件 ' + suffix)
+    c2 = mk_case(a, '备份后BUG ' + suffix)
     assert a.get(BASE + '/api/cases', params={'page_size': 100}).json()['total'] == 2
 
     # restore requires confirmation
@@ -84,7 +84,7 @@ def main():
     listed = a.get(BASE + '/api/cases', params={'page_size': 100}).json()
     assert listed['total'] == 1 and listed['items'][0]['id'] == c1['id']
     assert a.get(BASE + '/api/cases/%s' % c2['id']).status_code == 404
-    print('OK  恢复成功：备份后案件消失，备份前数据回到原状，旧库 .bak 保留')
+    print('OK  恢复成功：备份后BUG消失，备份前数据回到原状，旧库 .bak 保留')
 
     logs = a.get(BASE + '/api/admin/audit', params={'limit': 100}).json()
     assert any(x['action'] == 'admin_restore' for x in logs)

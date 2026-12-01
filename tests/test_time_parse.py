@@ -68,7 +68,7 @@ def check_server():
     case = r.json()
     assert case['event_time'] == '2026-11-24 18:47:21', case['event_time']
     assert case.get('event_time_raw') == '2026年11月24日 18点47分21秒'
-    print('OK  创建案件：中文时间 -> 规范存储（保留原文）')
+    print('OK  创建BUG：中文时间 -> 规范存储（保留原文）')
 
     bad = c.post(BASE + '/api/cases', json={
         'title': '坏时间 ' + suffix, 'event_time': '昨天下午', 'time_type': 'pc',
@@ -93,7 +93,7 @@ def check_server():
     em = pre.get('evidence_manifest') or {}
     assert em.get('version') == 'v2', em
     assert any((f.get('selected') or 0) > 0 for f in em.get('files') or []), em
-    print('OK  中文时间案件预处理：时间窗正确、日志切片非空、证据清单 v2 生效')
+    print('OK  中文时间BUG预处理：时间窗正确、日志切片非空、证据清单 v2 生效')
 
     # analysis before preprocess -> 400
     c2 = c.post(BASE + '/api/cases', json={
@@ -118,7 +118,7 @@ def check_server():
                                                'version': cur['version']}).raise_for_status()
     got = c.get(BASE + '/api/cases/%s' % cid).json()['event_time']
     assert got == '2026-11-24 18:48:00', got
-    print('OK  编辑案件：中文时间 -> 规范存储')
+    print('OK  编辑BUG：中文时间 -> 规范存储')
 
 
 def main():

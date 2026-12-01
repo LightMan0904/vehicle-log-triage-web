@@ -46,8 +46,8 @@ def main():
     a.post(BASE + '/api/auth/register', json={'username': 'br_admin_' + suffix, 'password': '123456'}).raise_for_status()
     b.post(BASE + '/api/auth/register', json={'username': 'br_user_' + suffix, 'password': '123456'}).raise_for_status()
 
-    c1 = mk_case(a, 'ZIP 报告案件一 ' + suffix)
-    c2 = mk_case(a, 'ZIP 报告案件二 ' + suffix)
+    c1 = mk_case(a, 'ZIP 报告BUG一 ' + suffix)
+    c2 = mk_case(a, 'ZIP 报告BUG二 ' + suffix)
     cid = c1['id']
 
     log = ('[10:00:01:000]2026-01-01 10:00:00 INFO boot\n'
@@ -82,7 +82,7 @@ def main():
     md = z.read('reports/%s-report.md' % cid).decode('utf-8')
     csv_text = z.read('defects/%s-defect.csv' % cid).decode('utf-8-sig')
     assert manual in md and manual in csv_text
-    print('OK  批量报告 ZIP：2 份报告 + 2 份缺陷单 + manifest，缺失案件进 skipped')
+    print('OK  批量报告 ZIP：2 份报告 + 2 份缺陷单 + manifest，缺失BUG进 skipped')
 
     r_ai = a.get(BASE + '/api/batch/reports.zip', params={'ids': cid, 'source': 'ai'})
     z_ai = zipfile.ZipFile(io.BytesIO(r_ai.content))
@@ -95,10 +95,10 @@ def main():
     zb = zipfile.ZipFile(io.BytesIO(rb.content))
     mb = json.loads(zb.read('manifest.json'))
     assert mb['count'] == 0 and mb['skipped'][0]['reason'] == '无权限'
-    print('OK  无权限案件被跳过（manifest 记录原因）')
+    print('OK  无权限BUG被跳过（manifest 记录原因）')
 
     assert a.get(BASE + '/api/batch/reports.zip', params={'ids': ''}).status_code == 400
-    print('OK  未选择案件返回 400')
+    print('OK  未选择BUG返回 400')
 
     logs = a.get(BASE + '/api/admin/audit', params={'limit': 200}).json()
     assert any(x['action'] == 'case_report_batch_export' for x in logs)

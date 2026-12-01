@@ -19,24 +19,36 @@ DEVICE_EXTRA_MIN = timeutil.DEVICE_EXTRA_MIN
 MAX_EVIDENCE_CHARS = evidence_engine.MAX_EVIDENCE_CHARS
 MAX_TOKENS_LITE = 1300
 MAX_TOKENS_FULL = 2600
-ANALYZE_TIMEOUT_SEC = 600
+ANALYZE_TIMEOUT_SEC = 900
 ANALYZE_MIN_RETRY_SEC = 45
+ADAPTIVE_MAX_CALLS = 12
+ADAPTIVE_MAX_COMPLETION_TOKENS = 40000
+ADAPTIVE_MAX_EXTRA_ROUNDS = 2
+ADAPTIVE_TOKENS = ['0x8108', 'uotastep', 'uotastate', '0x55', 'ucmdid', 'nmsgid',
+                   'procmappcmd', 'gbk', 'payload parse fail', 'utf8 invalid']
 
-# Depth profiles (v1.1.2). Two-phase: Markdown analysis first (streamable and
-# human-readable), then a JSON structuring pass. P2 is the target-quality path.
+# Depth profiles. `auto` is the only UI-facing profile from v1.1.3 on; the old
+# p0/p1/p2 values stay for API compatibility and historical records.
 PROFILES = {
-    'p2': {'label': '标准分析（P2 目标）', 'evidence_chars': 32000, 'max_tokens': 5000,
-           'md_tokens': 6000, 'method_chars': 5000, 'retrieval_rounds': 2, 'plan_tokens': 2000,
-           'desc': '证据 32K、两阶段输出；面向 P2/P1 的默认深度'},
-    'p1': {'label': '增强分析（P1）', 'evidence_chars': 40000, 'max_tokens': 7000,
-           'md_tokens': 8000, 'method_chars': 7000, 'retrieval_rounds': 3, 'plan_tokens': 2400,
-           'desc': '证据 40K、更长输出，含成功/失败对照'},
-    'p0': {'label': '调查模式（P0）', 'evidence_chars': 60000, 'max_tokens': 9000,
-           'md_tokens': 12000, 'method_chars': 9000, 'retrieval_rounds': 4, 'plan_tokens': 2800,
-           'desc': '证据 60K、最长输出；用于 P0/复杂问题'},
+    'auto': {'label': '深度分析（自动升级）', 'evidence_chars': 80000, 'max_tokens': 12000,
+             'md_tokens': 16000, 'method_chars': 9000, 'retrieval_rounds': 5,
+             'plan_tokens': 3200,
+             'desc': '默认最强参数：证据 80K、Markdown 16K/JSON 12K、5 轮检索、自动升级'},
+    'p0': {'label': '调查模式（P0·历史档）', 'evidence_chars': 60000, 'max_tokens': 9000,
+           'md_tokens': 12000, 'method_chars': 9000, 'retrieval_rounds': 4,
+           'plan_tokens': 2800,
+           'desc': '历史档位；仅为旧 API 兼容保留'},
+    'p1': {'label': '增强分析（P1·历史档）', 'evidence_chars': 40000, 'max_tokens': 7000,
+           'md_tokens': 8000, 'method_chars': 7000, 'retrieval_rounds': 3,
+           'plan_tokens': 2400,
+           'desc': '历史档位；仅为旧 API 兼容保留'},
+    'p2': {'label': '标准分析（P2·历史档）', 'evidence_chars': 32000, 'max_tokens': 5000,
+           'md_tokens': 6000, 'method_chars': 5000, 'retrieval_rounds': 2,
+           'plan_tokens': 2000,
+           'desc': '历史档位；仅为旧 API 兼容保留'},
 }
-DEFAULT_PROFILE = 'p2'
-PROFILE_FOR_GRADE = {'P0': 'p0', 'P1': 'p1', 'P2': 'p2'}
+DEFAULT_PROFILE = 'auto'
+PROFILE_FOR_GRADE = {'P0': 'auto', 'P1': 'auto', 'P2': 'auto'}
 
 
 class PreprocessError(RuntimeError):
@@ -261,7 +273,7 @@ def _build_evidence_legacy(case, case_dir, window=''):
     """Old v1 evidence builder, kept as a fallback when v2 fails."""
     txt_dir = os.path.join(case_dir, 'txt')
     parts = []
-    parts.append('## 案件\n标题：%s\n时间：%s（%s）\n时间窗：%s\n项目：%s\n模块：%s\n版本：%s\n分级：%s\n现象：%s\n' % (
+    parts.append('## BUG\n标题：%s\n时间：%s（%s）\n时间窗：%s\n项目：%s\n模块：%s\n版本：%s\n分级：%s\n现象：%s\n' % (
         case.get('title', ''), case.get('event_time', ''), case.get('time_type', 'pc'), window,
         case.get('project', '-'), case.get('module', '-'), case.get('version', '-'),
         case.get('grade', 'P1'), case.get('symptom', '')))
@@ -342,7 +354,7 @@ def _repair_messages(raw):
 
 
 def profile_for_case(case):
-    return PROFILE_FOR_GRADE.get(case.get('grade') or '', DEFAULT_PROFILE)
+    return DEFAULT_PROFILE
 
 
 def profile_label(profile):
@@ -367,13 +379,22 @@ def _load_method(settings, case, max_chars, enabled=True):
         return ''
 
 
-def _md_messages(case, evidence, knowledge_text='', method_text=''):
+def _user_context_part(user_context):
+    if not user_context:
+        return ''
+    return ('\n\n=== 用户补充信息 / 定位方向（待验证假设，不得当证据） ===\n%s\n'
+            '请把用户方向作为候选假设，用日志证据验证或否定；不得跳过证据直接迎合用户。'
+            % (user_context or '')[:4000])
+
+
+def _md_messages(case, evidence, knowledge_text='', method_text='', user_context=''):
     system = (method_text or SKILL_RULES) + (
         '\n\n本轮先输出给人看的 Markdown 分析，不要输出 JSON。')
     knowledge_part = ''
     if knowledge_text:
         knowledge_part = '\n\n=== 依据文档（知识库，可能引用） ===\n%s\n' \
                          '引用时请标注「依据：《文档标题》」；文档与日志矛盾时以日志为准。' % knowledge_text
+    user_context_part = _user_context_part(user_context)
     user = (
         '请按 skill 方法分析下面的车载终端问题，输出《测试问题分析报告》Markdown。\n'
         '必须包含：\n'
@@ -387,13 +408,14 @@ def _md_messages(case, evidence, knowledge_text='', method_text=''):
         '8. 给开发的交接单（5 句话）\n\n'
         '要求：结论要有证据原文；区分已验证事实/推断/待验证；不要编造日志行。\n'
         '报告长度控制在 8000 字以内；证据清单摘录关键行即可，不要整段复制日志。\n\n'
-        '=== 证据 ===\n%s%s' % (evidence, knowledge_part)
+        '=== 证据 ===\n%s%s%s' % (evidence, knowledge_part, user_context_part)
     )
     return [{'role': 'system', 'content': system},
             {'role': 'user', 'content': user}]
 
 
-def _json_messages(case, analysis_md, evidence, mode, md_empty=False):
+def _json_messages(case, analysis_md, evidence, mode, md_empty=False,
+                   user_context='', evidence_cap=22000):
     schema = dict(LITE_SCHEMA)
     if mode == 'full':
         schema.update(FULL_EXTRA)
@@ -408,9 +430,10 @@ def _json_messages(case, analysis_md, evidence, mode, md_empty=False):
     user = (
         head + '\n\n输出 JSON 字段：\n%s\n\n'
         '=== Markdown 分析 ===\n%s\n\n'
-        '=== 证据（供核对，勿编造） ===\n%s'
+        '=== 证据（供核对，勿编造） ===\n%s%s'
         % (json.dumps(schema, ensure_ascii=False, indent=2),
-           (analysis_md or '（空）')[:12000], (evidence or '')[:22000]))
+           (analysis_md or '（空）')[:12000], (evidence or '')[:evidence_cap],
+           _user_context_part(user_context)))
     return [{'role': 'system',
              'content': '你是严格的 JSON 结构化器。只输出一个合法 JSON 对象，不要 markdown、'
                         '不要代码围栏、不要解释；字符串内引号必须转义。'},
@@ -418,7 +441,7 @@ def _json_messages(case, analysis_md, evidence, mode, md_empty=False):
 
 
 def _analyze_profile(case, settings, case_dir, evidence, knowledge_text, profile, deadline,
-                     progress_cb=None):
+                     progress_cb=None, user_context=''):
     """Two-phase analysis: Markdown report -> JSON structure. Returns (result, usage, chars)."""
     cfg = _profile_cfg(profile)
     mode = case.get('output_mode') or 'full'
@@ -438,6 +461,9 @@ def _analyze_profile(case, settings, case_dir, evidence, knowledge_text, profile
     attempts = []
     usage_total = {'prompt_tokens': 0, 'completion_tokens': 0}
     phases = []
+    adaptive = []
+    is_auto = (profile == 'auto')
+    json_evidence_cap = 30000 if is_auto else 22000
     retrieval_stats = {'rounds': 0, 'queries': 0, 'hits': 0, 'errors': 0, 'chars': 0}
 
     def remaining():
@@ -475,6 +501,18 @@ def _analyze_profile(case, settings, case_dir, evidence, knowledge_text, profile
         phases.append(dict(rec))
         return content, u
 
+    def budget_ok(extra=1):
+        return (len(attempts) + extra <= ADAPTIVE_MAX_CALLS
+                and usage_total['completion_tokens'] < ADAPTIVE_MAX_COMPLETION_TOKENS)
+
+    def missing_core_evidence(data):
+        ev_low = (evidence or '').lower()
+        try:
+            text = json.dumps(data, ensure_ascii=False).lower()
+        except Exception:
+            text = ''
+        return [tok for tok in ADAPTIVE_TOKENS if tok in ev_low and tok not in text]
+
     # Bounded retrieval loop: model proposes a query plan, server executes it.
     retrieval_enabled = (settings.get('retrieval', True)
                          and os.environ.get('TRIAGE_RETRIEVAL', '1') != '0')
@@ -487,7 +525,8 @@ def _analyze_profile(case, settings, case_dir, evidence, knowledge_text, profile
         for rnd in range(1, max_rounds + 1):
             if remaining() < ANALYZE_MIN_RETRY_SEC:
                 break
-            msgs = retrieval.plan_messages(case, file_names, evidence, rnd, max_rounds, previous)
+            msgs = retrieval.plan_messages(case, file_names, evidence, rnd, max_rounds, previous,
+                                           user_context=user_context)
             notify('retrieval_plan_%d' % rnd, '第 %d/%d 轮定向检索' % (rnd, max_rounds))
             try:
                 content, u = call(msgs, cfg.get('plan_tokens', 1000),
@@ -528,7 +567,8 @@ def _analyze_profile(case, settings, case_dir, evidence, knowledge_text, profile
             if len(evidence) > cap:
                 evidence = evidence[:cap] + '\n…（定向检索结果已按预算截断）'
 
-    messages = _md_messages(case, evidence, knowledge_text, method_text)
+    messages = _md_messages(case, evidence, knowledge_text, method_text,
+                            user_context=user_context)
 
     # Phase A: Markdown analysis (human-readable, streamable later).
     notify('analysis', '正在生成分析报告…')
@@ -538,7 +578,7 @@ def _analyze_profile(case, settings, case_dir, evidence, knowledge_text, profile
     # Reasoning models can spend the whole token budget on reasoning and return
     # an empty content; retry with a bigger budget and a "skip long reasoning" note.
     if (len(md.strip()) < 100 or (u or {}).get('finish_reason') == 'length') \
-            and remaining() > ANALYZE_MIN_RETRY_SEC:
+            and remaining() > ANALYZE_MIN_RETRY_SEC and budget_ok():
         retry = [dict(m) for m in messages]
         retry[-1]['content'] += ('\n\n【重要】直接输出最终报告，不要复述/展开推理过程；'
                                  '报告开头就是结论。若内容较长，优先保留结论、证据和分层定界。')
@@ -547,12 +587,27 @@ def _analyze_profile(case, settings, case_dir, evidence, knowledge_text, profile
         if md2 and len(md2.strip()) >= len(md.strip()):
             md = md2
             u = u2
+            md_reasoning += int((u2 or {}).get('reasoning_chars') or 0)
+    # auto: one more bounded escalation if still empty/truncated
+    if is_auto and (len(md.strip()) < 100 or (u or {}).get('finish_reason') == 'length') \
+            and remaining() > ANALYZE_MIN_RETRY_SEC and budget_ok():
+        retry = [dict(m) for m in messages]
+        retry[-1]['content'] += ('\n\n【重要】直接输出最终报告，不要长推理；若预算紧张，'
+                                 '先给结论与证据清单，省略重复解释。')
+        md3, u3 = call(retry, int(cfg['md_tokens'] * 1.8), 'analysis_escalate', json_mode=False)
+        if md3 and len(md3.strip()) >= len(md.strip()):
+            md = md3
+            u = u3
+            md_reasoning += int((u3 or {}).get('reasoning_chars') or 0)
+            adaptive.append({'stage': 'markdown_escalation',
+                             'finish_reason': (u3 or {}).get('finish_reason')})
     md_truncated = (u or {}).get('finish_reason') == 'length'
     md_empty = len(md.strip()) < 100
     md_reasoning += int((u or {}).get('reasoning_chars') or 0)
 
     # Phase B: structure the report as JSON.
-    conv = _json_messages(case, md, evidence, mode, md_empty=md_empty)
+    conv = _json_messages(case, md, evidence, mode, md_empty=md_empty,
+                          user_context=user_context, evidence_cap=json_evidence_cap)
     notify('json', '正在结构化 JSON…')
     raw = ''
     data = None
@@ -603,6 +658,59 @@ def _analyze_profile(case, settings, case_dir, evidence, knowledge_text, profile
         data['_md_truncated'] = True
     if md_empty:
         data['_md_empty'] = True
+
+    # Bounded adaptive coverage pass: key evidence categories present in the
+    # evidence but absent from the result trigger deterministic targeted greps
+    # and one JSON re-structure (bounded by call/token/time budget).
+    if is_auto and remaining() > ANALYZE_MIN_RETRY_SEC:
+        extra_rounds = 0
+        while extra_rounds < ADAPTIVE_MAX_EXTRA_ROUNDS and budget_ok():
+            missing = missing_core_evidence(data)
+            if not missing:
+                break
+            files = [f['name'] for f in case.get('files', [])
+                     if f.get('kind') in ('log', 'rtf')]
+            if not files:
+                break
+            queries = []
+            for tok in missing[:3]:
+                queries.append({'tool': 'grep', 'file': files[0],
+                                'pattern': re.escape(tok), 'max': 20,
+                                'before': 0, 'after': 0})
+            extra_text, _stats = retrieval.execute_queries(
+                case, case_dir, {'queries': queries})
+            if not extra_text:
+                break
+            evidence = evidence + '\n\n## 自适应补充检索（关键证据补齐）\n' + extra_text
+            cap = int(cfg['evidence_chars']) + 20000
+            if len(evidence) > cap:
+                evidence = evidence[:cap] + '\n…（自适应补充检索已按预算截断）'
+            notify('adaptive', '补充关键证据后重新结构化…')
+            conv2 = _json_messages(case, md, evidence, mode, md_empty=md_empty,
+                                   user_context=user_context,
+                                   evidence_cap=json_evidence_cap)
+            try:
+                raw2, u2 = call(conv2, cfg['max_tokens'],
+                                'json_adaptive_%d' % (extra_rounds + 1), json_mode=True)
+                data2 = ai.parse_json(raw2, finish_reason=(u2 or {}).get('finish_reason'))
+                if isinstance(data2, dict):
+                    data = data2
+                    raw, u = raw2, u2
+                    data['analysis_md'] = md
+                    data['report_md'] = data.get('report_md') or md
+                    if md_truncated:
+                        data['_md_truncated'] = True
+                    if md_empty:
+                        data['_md_empty'] = True
+                    adaptive.append({'stage': 'core_evidence_fill',
+                                     'tokens': missing, 'chars': len(extra_text)})
+            except Exception:
+                break
+            extra_rounds += 1
+    remaining_missing = missing_core_evidence(data) if is_auto else []
+    if remaining_missing:
+        data['_needs_more_evidence'] = remaining_missing
+        adaptive.append({'stage': 'needs_more_evidence', 'tokens': remaining_missing})
     if not usage_total.get('prompt_tokens'):
         usage_total['prompt_tokens'] = (ai.estimate_tokens(method_text or SKILL_RULES)
                                         + ai.estimate_tokens(evidence))
@@ -625,18 +733,21 @@ def _analyze_profile(case, settings, case_dir, evidence, knowledge_text, profile
         'method_chars': len(method_text or ''),
         'evidence_chars': len(evidence),
         'retrieval': retrieval_stats,
+        'auto': is_auto,
+        'adaptive': adaptive,
+        'user_context_used': bool(user_context),
+        'needs_more_evidence': bool(data.get('_needs_more_evidence')),
     }
     return data, usage, len(evidence)
 
 
 def analyze(case, settings, case_dir, knowledge_text='', deadline=None, profile=None,
-            progress_cb=None):
+            progress_cb=None, user_context=''):
     """Run one AI analysis with bounded retries. Returns (result, usage, evidence_chars).
 
-    Retry policy (max 3 model calls total):
-      1. normal call;
-      2. if finish_reason=length -> retry once with bigger max_tokens + brevity note;
-      3. if still not valid JSON -> one json-repair call; failure raises AIJSONError.
+    profile=None uses the legacy single-call path; a profile name uses the
+    two-phase path (default `auto` from the UI: strongest budget + adaptive
+    escalation). user_context carries the user's chat supplement/direction.
     """
     ev_path = os.path.join(case_dir, 'txt', 'evidence.txt')
     if not os.path.exists(ev_path):
@@ -645,7 +756,8 @@ def analyze(case, settings, case_dir, knowledge_text='', deadline=None, profile=
     mode = case.get('output_mode') or 'lite'
     if profile:
         return _analyze_profile(case, settings, case_dir, evidence, knowledge_text,
-                                profile, deadline, progress_cb=progress_cb)
+                                profile, deadline, progress_cb=progress_cb,
+                                user_context=user_context)
     method_text = ''
     if settings.get('method_pack') or os.environ.get('TRIAGE_METHOD_PACK') == '1':
         try:
