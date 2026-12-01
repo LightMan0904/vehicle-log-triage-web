@@ -89,7 +89,11 @@ def check_server():
     info = pre['files'][0]
     assert info['lines_total'] == 3 and info['lines_in_window'] == 3, info
     assert pre['evidence_chars'] > 300, pre.get('evidence_chars')
-    print('OK  中文时间案件预处理：时间窗正确、日志切片非空')
+    assert pre.get('evidence_version') == 'v2', pre.get('evidence_version')
+    em = pre.get('evidence_manifest') or {}
+    assert em.get('version') == 'v2', em
+    assert any((f.get('selected') or 0) > 0 for f in em.get('files') or []), em
+    print('OK  中文时间案件预处理：时间窗正确、日志切片非空、证据清单 v2 生效')
 
     # analysis before preprocess -> 400
     c2 = c.post(BASE + '/api/cases', json={

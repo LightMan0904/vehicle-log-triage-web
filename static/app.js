@@ -47,6 +47,8 @@ function statusTag(s) {
 }
 function statusLabel(s) { return cat.status_labels[s] || s; }
 function modeLabel(m) { return m === 'full' ? '完整报告' : '轻量分析'; }
+const PROFILE_LABELS = { p2: '标准 · P2目标', p1: '增强 · P1', p0: '调查 · P0' };
+function profileLabel(p) { return PROFILE_LABELS[p] || ''; }
 function stopPoll() { if (pollTimer) { clearInterval(pollTimer); pollTimer = null; } }
 
 /* ---------------- boot & login ---------------- */
@@ -574,7 +576,7 @@ function renderNew() {
         <select id="f-grade"><option value="P1" selected>P1（有特点，需要给开发证据）</option><option value="P0">P0（高频/跨方/需复盘）</option><option value="P2">P2（一眼可见）</option></select></label>
       <label class="field"><span>项目</span><input id="f-project" list="projects" placeholder="如：项目A / 车型B"></label>
       <label class="field"><span>模块</span><input id="f-module" list="modules" placeholder="如：OTA / AEB / 流媒体"></label>
-      <label class="field"><span>设备版本</span><input id="f-version" placeholder="如：SOC-1.1.5_MCU-1.1.1"></label>
+      <label class="field"><span>设备版本</span><input id="f-version" placeholder="如：SOC-1.0.0_MCU-1.0.0"></label>
       <label class="field"><span>指派给</span><select id="f-assignee"><option value="">默认自己</option></select></label>
     </div>
     <datalist id="projects"></datalist><datalist id="modules"></datalist>
@@ -745,7 +747,7 @@ async function renderCase(id) {
     const actions = '<button class="mini" data-ana="' + esc(a.id) + '">查看</button>'
       + (a.status === 'error' ? ' <button class="mini" data-err="' + esc(a.id) + '">错误详情</button>' : '')
       + ((a.status === 'done' && canEdit) ? ' <button class="mini" data-adopt="' + esc(a.id) + '">采用</button>' : '');
-    return '<tr><td>' + esc(a.started_at || '-') + '</td><td>' + esc(modeLabel(a.mode)) + '</td>'
+    return '<tr><td>' + esc(a.started_at || '-') + '</td><td>' + esc(a.profile_label || modeLabel(a.mode)) + '</td>'
       + '<td>' + esc((a.provider || '') + '/' + (a.model || '')) + '</td><td>' + status + '</td>'
       + '<td class="muted">' + esc((a.summary || '').slice(0, 60)) + '</td><td>' + actions + '</td></tr>';
   }).join('');
@@ -762,7 +764,7 @@ async function renderCase(id) {
       ${c.deleted_at ? '<span class="tag err">已删除</span>' : ''}
       <span class="grow"></span>
       ${canEdit ? '<button id="btn-edit" ' + (analyzing ? 'disabled' : '') + '>编辑</button>' : ''}
-      ${!canEdit ? '' : analyzing ? '<button id="btn-cancel">取消分析</button>' : '<button class="primary" id="btn-ai-lite">AI 分析（轻量）</button><button id="btn-ai-full">AI 分析（完整报告）</button>'}
+      ${!canEdit ? '' : analyzing ? '<button id="btn-cancel">取消分析</button>' : '<button class="primary" id="btn-ai-p2">标准分析</button><button id="btn-ai-p1">增强分析</button><button id="btn-ai-p0">调查模式</button>'}
       <button id="btn-md">导出报告 .md</button>
       <button id="btn-xlsx">导出六字段 .xlsx</button>
       <button id="btn-defect">导出缺陷单 .csv</button>
@@ -772,12 +774,13 @@ async function renderCase(id) {
     <div class="muted" style="margin:8px 0">
       时间 ${esc(c.event_time)}（${c.time_type === 'device' ? '设备时间' : 'PC 时间'}） ·
       项目/模块 ${esc(c.project || '-')} / ${esc(c.module || '-')} ·
-      设备版本 ${esc(c.version_text || '-')} · 分级 ${esc(c.grade)} · ${modeLabel(c.output_mode)} ·
+      设备版本 ${esc(c.version_text || '-')} · 分级 ${esc(c.grade)} · ${modeLabel(c.output_mode)}${profileLabel(c.analysis_profile) ? ' · ' + profileLabel(c.analysis_profile) : ''} ·
       负责人 ${esc(c.owner || '-')} · 指派 ${esc(c.assignee || '-')} · v${c.version} · 更新于 ${esc(c.updated_at || c.created_at)}
     </div>
     ${c.symptom ? '<div class="symptom">' + esc(c.symptom) + '</div>' : ''}
     ${c.error ? '<div class="notice err" style="margin-top:10px">' + esc(c.error)
       + (analyses.some(a => a.status === 'error') ? '<div class="muted" style="margin-top:6px">可在下方「历史分析 → 错误详情」查看模型原始输出</div>' : '')
+      + (canEdit ? '<div class="row" style="margin-top:8px"><button class="mini" id="btn-retry-ai">重试分析</button><button class="mini" id="btn-retry-prep">重新预处理并分析</button></div>' : '')
       + '</div>' : ''}
     <div class="row" style="margin-top:12px">${statusSelect}
       ${canEdit ? '<span style="width:12px"></span><select id="f-assignee2"></select><button id="btn-assign">指派</button>' : ''}
@@ -787,7 +790,18 @@ async function renderCase(id) {
 
   <div class="card">
     <h2>预处理</h2>
-    <div class="muted">时间窗：${esc(p.window || '未生成')} · 证据 ${p.evidence_chars || 0} 字符（上限 16000）</div>
+    <div class="muted">时间窗：${esc(p.window || '未生成')} · 证据 ${p.evidence_chars || 0} 字符（上限 32000）</div>
+    ${p.evidence_manifest && p.evidence_manifest.version
+      ? '<div class="muted">证据引擎 ' + esc(p.evidence_manifest.version)
+        + ' · 选入 ' + ((p.evidence_manifest.files || []).reduce((s, f) => s + (f.selected || 0), 0)) + ' 行'
+        + (p.evidence_manifest.alignment && p.evidence_manifest.alignment.samples
+          ? ' · 时钟偏移 ' + (p.evidence_manifest.alignment.offset_seconds >= 0 ? '+' : '') + p.evidence_manifest.alignment.offset_seconds + 's（' + p.evidence_manifest.alignment.samples + ' 样本）'
+          : '')
+        + '</div>'
+        + '<div class="muted">命中分类：' + Object.entries(p.evidence_manifest.categories || {})
+          .filter(([, v]) => v.window || v.selected)
+          .map(([, v]) => esc(v.label || '') + ' ' + (v.selected || 0) + '/' + (v.window || 0)).join('；') + '</div>'
+      : ''}
     ${(p.warnings && p.warnings.length) ? '<div class="notice warn" style="margin-top:8px">' + p.warnings.map(esc).join('<br>') + '</div>' : ''}
     ${evFiles}
     <div style="margin-top:10px"><button id="btn-ev">查看发送给 AI 的证据</button></div>
@@ -802,6 +816,7 @@ async function renderCase(id) {
   </div></div>
 
   <div class="card" id="result"><div class="spinner"></div></div>
+  <div class="card" id="analysis-progress" style="display:none"></div>
   <div class="card" id="manual-box" style="display:none"></div>
   <div class="card"><h2>知识库参考 <a class="muted" style="font-weight:400;font-size:12px" href="#/knowledge">去管理</a></h2>${knHtml}</div>
   <div class="card"><h2>相似历史案件</h2><div id="similar-box" class="muted">查询中…</div></div>
@@ -844,10 +859,16 @@ async function renderCase(id) {
     try { await api('/api/cases/' + encodeURIComponent(id) + '/cancel', { method: 'POST' }); toast('已取消'); renderCase(id); }
     catch (e) { toast(e.message); }
   };
-  const aiLite = document.getElementById('btn-ai-lite');
-  if (aiLite) aiLite.onclick = () => runAnalyze(id, 'lite');
-  const aiFull = document.getElementById('btn-ai-full');
-  if (aiFull) aiFull.onclick = () => runAnalyze(id, 'full');
+  const aiP2 = document.getElementById('btn-ai-p2');
+  if (aiP2) aiP2.onclick = () => runAnalyze(id, 'p2');
+  const aiP1 = document.getElementById('btn-ai-p1');
+  if (aiP1) aiP1.onclick = () => runAnalyze(id, 'p1');
+  const aiP0 = document.getElementById('btn-ai-p0');
+  if (aiP0) aiP0.onclick = () => runAnalyze(id, 'p0');
+  const retryAi = document.getElementById('btn-retry-ai');
+  if (retryAi) retryAi.onclick = () => runAnalyze(id, c.analysis_profile || 'p2');
+  const retryPrep = document.getElementById('btn-retry-prep');
+  if (retryPrep) retryPrep.onclick = () => reprocessAndAnalyze(id, c.analysis_profile || 'p2');
   document.getElementById('btn-md').onclick = () => window.open('/api/cases/' + encodeURIComponent(id) + '/report', '_blank');
   document.getElementById('btn-xlsx').onclick = () => window.open('/api/cases/' + encodeURIComponent(id) + '/report.xlsx', '_blank');
   document.getElementById('btn-defect').onclick = () => window.open('/api/cases/' + encodeURIComponent(id) + '/defect.csv', '_blank');
@@ -913,6 +934,9 @@ async function renderCase(id) {
       const meta = rec.meta ? JSON.stringify(rec.meta, null, 2) : '';
       box.innerHTML = '<h3>错误详情 · ' + esc(rec.started_at || '') + '</h3>'
         + '<div class="notice err">' + esc(rec.error || '') + '</div>'
+        + (rec.analysis_md
+          ? '<div class="muted">已生成的 Markdown 分析（JSON 结构化失败前保存）：</div><pre class="evidence">' + esc(rec.analysis_md) + '</pre>'
+          : '')
         + (rec.raw_content
           ? '<div class="muted">模型原始输出（可能已截断保存）：</div><pre class="evidence">' + esc(rec.raw_content) + '</pre>'
           : '<div class="muted">该分析记录没有保存原始输出（旧版本记录）。</div>')
@@ -1089,15 +1113,21 @@ function renderEditPanel(c, id) {
   };
 }
 
-async function runAnalyze(id, mode) {
+async function runAnalyze(id, profile) {
   try {
     await api('/api/cases/' + encodeURIComponent(id) + '/analyze', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ output_mode: mode }),
+      body: JSON.stringify({ profile: profile }),
     });
-    toast('已开始' + (mode === 'full' ? '完整报告' : '轻量') + '分析…');
+    toast('已开始' + (profileLabel(profile) || '分析') + '…');
     renderCase(id);
-  } catch (e) { toast(e.message); }
+  } catch (e) {
+    toast(e.message);
+    if (/预处理|时间窗|窗口内|窗口/.test(e.message)
+        && confirm('当前预处理结果无效，是否重新预处理后分析？')) {
+      reprocessAndAnalyze(id, profile);
+    }
+  }
 }
 
 function startPoll(id) {
@@ -1107,10 +1137,55 @@ function startPoll(id) {
     try {
       const c = await api('/api/cases/' + encodeURIComponent(id));
       const key = (c.active_analysis || '') + '|' + c.status;
-      if (key !== last) { last = key; renderCase(id); }
+      if (key !== last) { last = key; renderCase(id); return; }
+      if (c.active_analysis) {
+        try {
+          const rec = await api('/api/cases/' + encodeURIComponent(id) + '/analyses/' + encodeURIComponent(c.active_analysis));
+          renderProgress(rec);
+        } catch (e) { /* keep polling */ }
+      }
       if (!c.active_analysis && c.status !== 'analyzing') stopPoll();
     } catch (e) { stopPoll(); }
-  }, 2000);
+  }, 1000);
+}
+
+function renderProgress(rec) {
+  const box = document.getElementById('analysis-progress');
+  if (!box || !rec) return;
+  const labels = {
+    queued: '排队中', starting: '准备中', analysis: '生成分析报告',
+    analysis_retry: '重试生成报告', json: '结构化 JSON', json_retry: '重试 JSON',
+    json_repair: '修复 JSON', running: '进行中',
+  };
+  let phase = rec.phase || 'running';
+  let label = labels[phase] || phase;
+  if (phase.indexOf('retrieval') === 0) label = '定向检索';
+  let elapsed = '';
+  if (rec.started_at) {
+    const t = new Date(String(rec.started_at).replace(' ', 'T')).getTime();
+    if (t) elapsed = ' · 已用 ' + Math.max(0, Math.round((Date.now() - t) / 1000)) + ' 秒';
+  }
+  let html = '<h2>分析进行中</h2><div class="muted">阶段：' + esc(label) + elapsed
+    + (rec.progress_message ? ' · ' + esc(rec.progress_message) : '') + '</div>';
+  if (rec.reasoning_text) {
+    html += '<details style="margin-top:8px"><summary class="muted">推理过程（尾部，最多 4K 字符）</summary>'
+      + '<pre class="evidence" style="max-height:240px;overflow:auto">' + esc(rec.reasoning_text) + '</pre></details>';
+  }
+  if (rec.progress_text) {
+    html += '<div class="muted" style="margin-top:8px">实时输出（尾部，最多 4K 字符）：</div>'
+      + '<pre class="evidence" style="max-height:240px;overflow:auto">' + esc(rec.progress_text) + '</pre>';
+  }
+  box.style.display = 'block';
+  box.innerHTML = html;
+}
+
+async function reprocessAndAnalyze(id, profile) {
+  try {
+    toast('正在重新预处理…');
+    await api('/api/cases/' + encodeURIComponent(id) + '/preprocess', { method: 'POST' });
+    toast('预处理完成，开始分析…');
+    await runAnalyze(id, profile);
+  } catch (e) { toast(e.message); }
 }
 
 /* ---------------- result render ---------------- */
@@ -1235,7 +1310,7 @@ async function renderSettings() {
     <b>说明</b><br>
     · 每个账号有独立的 Key、模型、技能目录；同事的配置互不影响。<br>
     · 模型下拉框默认是各厂商参考列表；点「从厂商获取模型列表」会调用厂商 <code>/models</code> 接口拿真实列表（需要 Key 可用）。<br>
-    · 单次分析有硬限制：证据 16000 字符、max_tokens 1300/2600、超时 240 秒自动停止，不需要手动配。<br>
+    · 单次分析有硬限制：证据 32K~60K 字符（按档位）、两阶段输出（Markdown 2600~5000 + JSON 4000~8000 tokens）、定向检索 2~4 轮、超时 600 秒自动停止；同时最多 2 个重分析排队执行（TRIAGE_ANALYZE_CONCURRENCY）。<br>
     · 案件页支持编辑 / 删除（回收站）/ 状态流转 / 指派 / 评论；分析中不可编辑。
   </div>`;
 

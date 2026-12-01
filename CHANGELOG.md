@@ -1,5 +1,43 @@
 # 变更记录
 
+## v1.1.2 — 2026-12-01
+
+**分析深度升级（合并内部 v1.2.0~v1.2.4 迭代，集中发布）。**
+
+### 证据引擎 v2（原内部 v1.2.0）
+- 新增 `triage/services/evidence.py`：分类模式库（OTA 状态机 / 协议交互 / 编解码异常 / 下载 / 网络 / 成功失败）；
+- 事件中心选证：按距问题时间距离 + 分类优先级 + 状态跳变 + 关键 token 排序；分类配额 + 关键行强制覆盖 + 上下文 + 时间顺序；
+- 时钟对齐（系统日志行首 PC 时间 vs 行内设备时间，中位数偏移）；状态机序列、成功/失败对照线索、命中统计、缺失项；
+- 证据上限 16000→32000，生成 `evidence_manifest.json`，案件页显示选入行数/时钟偏移/分类命中；
+- 新增 `triage/services/skillpack.py`：从技能目录加载完整 `SKILL.md` 方法包（硬门槛/分级/六步/指纹表/输出规范/自检），带预算/缓存/回退。
+
+### 三档分析 + 两阶段输出（原内部 v1.2.1）
+- 三档：`p2` 标准（默认，P2 目标）/ `p1` 增强 / `p0` 调查；按案件 grade 自动映射，UI 可手动选择；
+- 两阶段：先输出完整 Markdown《测试问题分析报告》，再结构化 JSON；Markdown 存入结果，JSON 失败仍可查看；
+- 分析接口支持 `profile`；超时 240→600 秒；方法提示包默认启用（`TRIAGE_METHOD_PACK=0` 可关闭）。
+
+### 受限检索回路（原内部 v1.2.2）
+- 新增 `triage/services/retrieval.py`：模型输出 JSON 查询计划，服务端白名单执行 list_files/grep/context/state_sequence/protocol_stats/contrast；
+- 只访问案件切片文件、禁止路径穿越；每轮 ≤6 查询、grep ≤80 行、上下文 ≤2 行、结果 ≤8000 字符；非法计划回退确定性证据；
+- 按档位 2~4 轮，结果追加到证据后再分析；usage 记录检索轮次/命中/错误。
+
+### 过程可见 + 错误恢复 + 并发保护（原内部 v1.2.3）
+- SSE 流式输出，分析记录实时写 `phase/progress_message/progress_text/reasoning_text`；案件页「分析进行中」卡片展示阶段、耗时、输出尾部、可折叠推理过程；
+- 错误提示区支持「重试分析」「重新预处理并分析」；预处理无效时前端提示一键修复；
+- `TRIAGE_ANALYZE_CONCURRENCY`（默认 2）限制并发，排队/超时明确提示。
+
+### reasoning 模型适配 + 真实基准（原内部 v1.2.4）
+- 记录 `reasoning_chars`；Markdown 阶段思考占满预算时自动加大预算重试；JSON 阶段在 Markdown 为空时直接基于证据分析并强制覆盖 0x8108/uOtaStep/0x55/nMsgId/gbk；
+- 预算：md 6000~12000、JSON 5000~9000、检索计划 2000~2800 tokens；检索计划 JSON 截断自动重试；
+- 真实 otaCase 基准（详见 `tests/BENCHMARK.md`）：p2 档关键点 **5/5**、六字段完整（约 2 分钟，prompt 79K/completion 24K tokens）；p0 调查模式 **5/5**、Markdown 完整（约 3 分钟，85K/34K tokens）；
+- 新增 `tests/benchmark_ota_case.py`（手动真实基准，默认只保存摘要）。
+
+### 测试
+- 新增 `test_evidence.py`、`test_skillpack.py`、`test_analysis_phases.py`、`test_retrieval.py`、`test_analysis_flow.py`；
+- 全量回归 **27/27 通过**。
+
+> 发布节奏：后续不再逐个小改动发版，按 0.0.1 累积发布，目标 v2.0.0 达到可用状态。
+
 ## v1.1.1 — 2026-11-30
 
 **修复 otaCase 分析失败：问题时间解析 + 预处理校验 + AI JSON 健壮性。**
@@ -26,7 +64,7 @@
   - `triage/config.py`：项目根/数据/静态资源路径与版本号的唯一来源
   - `triage/storage/repo.py`：SQLite 仓储层
   - `triage/services/`：`ai.py`、`pipeline.py`、`knowledge.py`、`similar.py`、`notify.py`、`dingtalk.py`、`backup.py`
-  - `triage/legacy_routes.py`：原 `app.py` 的 FastAPI 路由（后续 v1.2.0 再拆 `routers/`）
+  - `triage/legacy_routes.py`：原 `app.py` 的 FastAPI 路由（后续版本再拆 `routers/`）
 - 根 `app.py` 保留为 5 行兼容入口，`uvicorn app:app`、`start.ps1/start.sh`、README 命令均不变
 - 路径统一由 `triage/config.py` 推导（`TRIAGE_DATA_DIR`/`TRIAGE_DB` 语义不变）；健康接口版本改为读 `VERSION` 文件
 - `tests/test_repo.py` 改为 `from triage.storage import repo`；其余测试全部走 HTTP，不受影响

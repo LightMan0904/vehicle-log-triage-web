@@ -27,11 +27,16 @@ SERVER_LOG = os.path.join(ROOT, 'tests', '_run_server.log')
 UNIT_TESTS = [
     ('repo_unit', 'test_repo.py'),
     ('ai_json_unit', 'test_ai_json.py'),
+    ('evidence_unit', 'test_evidence.py'),
+    ('skillpack_unit', 'test_skillpack.py'),
+    ('analysis_phases_unit', 'test_analysis_phases.py'),
+    ('retrieval_unit', 'test_retrieval.py'),
 ]
 
 SERVER_TESTS = [
     ('smoke_core', 'smoke_test.py'),
     ('time_parse', 'test_time_parse.py'),
+    ('analysis_flow', 'test_analysis_flow.py'),
     ('real_case_53MB', 'test_real_case.py'),
     ('backup_restore', 'test_backup.py'),
     ('batch_ops', 'test_batch.py'),

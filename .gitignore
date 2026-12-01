@@ -3,6 +3,9 @@ data/
 cases/
 tests/_data/
 tests/_ops_data/
+tests/_run_data/
+tests/_bench_case/
+tests/benchmarks/
 __pycache__/
 *.pyc
 *.pyo

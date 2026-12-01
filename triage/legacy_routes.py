@@ -79,6 +79,11 @@ EVENT_CAP = 300
 
 SESSION_DAYS = 7
 _case_locks = defaultdict(threading.Lock)
+# Limit concurrent heavy AI analyses per instance (each analysis may call the
+# model 4-8 times: retrieval plans + markdown + JSON). Queued analyses wait for
+# a slot; the watchdog still guards them.
+ANALYZE_CONCURRENCY = max(1, int(os.environ.get('TRIAGE_ANALYZE_CONCURRENCY', '2')))
+_analyze_sem = threading.BoundedSemaphore(ANALYZE_CONCURRENCY)
 _oauth_states = {}  # dingtalk oauth state -> created timestamp
 OAUTH_STATE_TTL = 600
 
@@ -311,6 +316,7 @@ def _normalize_case(c):
     c.setdefault('active_analysis', None)
     c.setdefault('version_text', '')
     c.setdefault('logs', [])
+    c.setdefault('analysis_profile', pipeline.profile_for_case(c))
     if c.get('status') not in STATUS_LABELS:
         c['status'] = 'created'
     raw_time = c.get('event_time') or ''
@@ -380,8 +386,10 @@ def list_analyses(cid):
     out = []
     for rec in repo.list_analyses(cid):
         out.append({
-            'id': rec.get('id'), 'mode': rec.get('mode'), 'provider': rec.get('provider'),
-            'model': rec.get('model'), 'status': rec.get('status'), 'created_by': rec.get('created_by'),
+            'id': rec.get('id'), 'mode': rec.get('mode'), 'profile': rec.get('profile'),
+            'profile_label': pipeline.profile_label(rec.get('profile')) if rec.get('profile') else '',
+            'provider': rec.get('provider'), 'model': rec.get('model'), 'status': rec.get('status'),
+            'created_by': rec.get('created_by'),
             'started_at': rec.get('started_at'), 'finished_at': rec.get('finished_at'),
             'duration_ms': rec.get('duration_ms'), 'usage': rec.get('usage'),
             'error': rec.get('error'),
@@ -1829,15 +1837,78 @@ def _watchdog(cid, aid, started):
             return
 
 
-def _analyze_worker(cid, settings, aid, started, knowledge_text=''):
+def _analyze_worker(cid, settings, aid, started, knowledge_text='', profile=None):
+    acquired = False
+    prog = {'phase': 'queued', 'message': '排队中…', 'text': '', 'reasoning': '', 'last': 0.0}
+
+    def progress_cb(phase, message='', text='', kind='content'):
+        if phase == 'delta':
+            if kind == 'reasoning':
+                prog['reasoning'] = (prog['reasoning'] + (text or ''))[-4000:]
+            else:
+                prog['text'] = (prog['text'] + (text or ''))[-4000:]
+            phase = prog['phase']
+        else:
+            prog['phase'] = phase
+            prog['message'] = message or ''
+            if phase in ('analysis', 'analysis_retry', 'json', 'json_retry', 'json_repair'):
+                prog['text'] = ''
+            if phase.startswith('retrieval'):
+                prog['text'] = ''
+                prog['reasoning'] = ''
+        now = time.time()
+        if now - prog['last'] < 1.0:
+            return
+        prog['last'] = now
+        try:
+            update_analysis(cid, aid, phase=phase, progress_message=prog['message'],
+                            progress_text=prog['text'], reasoning_text=prog['reasoning'],
+                            progress_updated_at=now_str())
+        except HTTPException:
+            pass
+
+    mock = bool(settings.get('mock'))
+    if not mock:
+        try:
+            update_analysis(cid, aid, phase='queued', progress_message='排队中…',
+                            progress_updated_at=now_str())
+        except HTTPException:
+            pass
+        acquired = _analyze_sem.acquire(timeout=max(30, min(300, pipeline.ANALYZE_TIMEOUT_SEC)))
+        if not acquired:
+            msg = '分析队列繁忙（并发上限 %d），请稍后重试' % ANALYZE_CONCURRENCY
+            try:
+                update_analysis(cid, aid, status='error', finished_at=now_str(), error=msg)
+
+                def fn(c2):
+                    c2['active_analysis'] = None
+                    if c2.get('status') == 'analyzing':
+                        c2['status'] = 'error'
+                        c2['error'] = msg
+                mutate_case(cid, fn)
+            except HTTPException:
+                pass
+            return
+        try:
+            update_analysis(cid, aid, phase='starting', progress_message='准备分析…')
+            c0 = load_case(cid)
+            if c0.get('deleted_at') or c0.get('active_analysis') != aid:
+                update_analysis(cid, aid, status='cancelled', finished_at=now_str(),
+                                error='已取消或超时')
+                _analyze_sem.release()
+                acquired = False
+                return
+        except HTTPException:
+            pass
     try:
         case = load_case(cid)
-        if settings.get('mock'):
+        if mock:
             ev = open(os.path.join(case_dir(cid), 'txt', 'evidence.txt'), encoding='utf-8', errors='replace').read()
             result, usage = pipeline.mock_result(case, ev, case_dir(cid)), {'prompt_tokens': 0, 'completion_tokens': 0}
         else:
             result, usage, _ = pipeline.analyze(case, settings, case_dir(cid), knowledge_text=knowledge_text,
-                                                deadline=started + pipeline.ANALYZE_TIMEOUT_SEC)
+                                                deadline=started + pipeline.ANALYZE_TIMEOUT_SEC,
+                                                profile=profile, progress_cb=progress_cb)
         c = load_case(cid)
         if c.get('deleted_at'):
             update_analysis(cid, aid, status='cancelled', finished_at=now_str(), error='案件已删除')
@@ -1847,7 +1918,7 @@ def _analyze_worker(cid, settings, aid, started, knowledge_text=''):
             return
         duration = int((time.time() - started) * 1000)
         update_analysis(cid, aid, status='done', result=result, usage=usage,
-                        finished_at=now_str(), duration_ms=duration)
+                        finished_at=now_str(), duration_ms=duration, profile=profile)
 
         def fn(c2):
             c2['result'] = result
@@ -1868,8 +1939,9 @@ def _analyze_worker(cid, settings, aid, started, knowledge_text=''):
         updated = mutate_case(cid, fn)
         for u in case_recipients(updated):
             push_user_notification(u, 'analysis', '分析完成：%s' % (updated.get('title') or cid),
-                                   '模式 %s · %s tokens' % (updated.get('output_mode'),
-                                                           (usage.get('prompt_tokens', 0) + usage.get('completion_tokens', 0))),
+                                   '模式 %s · %s tokens' % (
+                                       pipeline.profile_label(profile or updated.get('analysis_profile')),
+                                       (usage.get('prompt_tokens', 0) + usage.get('completion_tokens', 0))),
                                    cid)
     except ai.AIJSONError as e:
         meta = getattr(e, 'meta', {}) or {}
@@ -1877,6 +1949,7 @@ def _analyze_worker(cid, settings, aid, started, knowledge_text=''):
         try:
             update_analysis(cid, aid, status='error', finished_at=now_str(),
                             error=msg[:500], raw_content=(e.raw or '')[:8000], meta=meta,
+                            analysis_md=(meta.get('analysis_md') or '')[:8000],
                             usage=meta.get('usage'))
             c = load_case(cid)
             if c.get('active_analysis') == aid:
@@ -1909,6 +1982,9 @@ def _analyze_worker(cid, settings, aid, started, knowledge_text=''):
                                            str(e)[:200], cid)
         except HTTPException:
             pass
+    finally:
+        if acquired:
+            _analyze_sem.release()
 
 
 @app.post('/api/cases/{cid}/analyze')
@@ -1925,6 +2001,16 @@ async def analyze(cid: str, request: Request):
     mode = body.get('output_mode') if isinstance(body, dict) else None
     if mode in ('lite', 'full'):
         case['output_mode'] = mode
+    profile = None
+    if isinstance(body, dict) and body.get('profile'):
+        p = str(body.get('profile')).strip().lower()
+        if p in pipeline.PROFILES:
+            profile = p
+    if not profile:
+        profile = pipeline.profile_for_case(case)
+    if mode not in ('lite', 'full'):
+        case['output_mode'] = 'full' if profile in ('p1', 'p0') else 'lite'
+    case['analysis_profile'] = profile
     if not case.get('files'):
         raise HTTPException(400, '请先上传日志文件')
     pre = case.get('preprocess') or {}
@@ -1951,6 +2037,7 @@ async def analyze(cid: str, request: Request):
         pass
     save_analysis(cid, {
         'id': aid, 'case_id': cid, 'mode': case.get('output_mode') or 'lite',
+        'profile': profile,
         'provider': settings.get('provider'), 'model': settings.get('model'),
         'status': 'running', 'created_by': username, 'started_at': now_str(),
         'finished_at': None, 'duration_ms': None, 'usage': None, 'error': None,
@@ -1960,18 +2047,22 @@ async def analyze(cid: str, request: Request):
 
     def fn(c):
         c['output_mode'] = case.get('output_mode') or 'lite'
+        c['analysis_profile'] = profile
         c['active_analysis'] = aid
         if not lifecycle:
             c['status'] = 'analyzing'
             c['error'] = None
-        add_event(c, username, 'analyze_start', mode=c['output_mode'], analysis_id=aid)
+        add_event(c, username, 'analyze_start', mode=c['output_mode'], profile=profile,
+                  analysis_id=aid)
     mutate_case(cid, fn)
-    threading.Thread(target=_analyze_worker, args=(cid, dict(settings), aid, started, knowledge_text), daemon=True).start()
+    threading.Thread(target=_analyze_worker, args=(cid, dict(settings), aid, started, knowledge_text, profile), daemon=True).start()
     threading.Thread(target=_watchdog, args=(cid, aid, started), daemon=True).start()
     audit(request, username, 'case_analyze', 'case', cid,
-          {'mode': case.get('output_mode'), 'analysis_id': aid, 'provider': settings.get('provider'),
+          {'mode': case.get('output_mode'), 'profile': profile, 'analysis_id': aid,
+           'provider': settings.get('provider'),
            'model': settings.get('model'), 'knowledge_docs': [d['id'] for d in used_docs]})
-    return {'ok': True, 'status': 'analyzing', 'analysis_id': aid, 'lifecycle': lifecycle}
+    return {'ok': True, 'status': 'analyzing', 'analysis_id': aid, 'profile': profile,
+            'lifecycle': lifecycle}
 
 
 @app.get('/api/cases/{cid}/analyses')
@@ -2564,6 +2655,7 @@ def health():
         counts = {}
     return {'ok': True, 'version': config.app_version(), 'storage': 'sqlite',
             'providers': len(ai.PROVIDERS), 'counts': counts,
+            'analyze_concurrency': ANALYZE_CONCURRENCY,
             'dingtalk': {'configured': dingtalk.public_config()['configured'],
                          'enabled': dingtalk.public_config()['enabled']},
             'notify': {'enabled': notify.public_config()['enabled']},

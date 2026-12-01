@@ -170,7 +170,8 @@ def list_models(settings, timeout=20):
         return None
 
 
-def chat(settings, messages, max_tokens=2000, json_mode=True, temperature=0.2, timeout=180):
+def chat(settings, messages, max_tokens=2000, json_mode=True, temperature=0.2, timeout=180,
+         on_delta=None):
     meta, kind, base, key, model = resolve(settings)
     if not key and settings.get('provider') not in ('ollama',):
         raise AIError('未配置 API Key，请到「设置」填写。')
@@ -179,8 +180,141 @@ def chat(settings, messages, max_tokens=2000, json_mode=True, temperature=0.2, t
     if not model:
         raise AIError('未选择模型。')
     if kind == 'anthropic':
-        return _chat_anthropic(base, key, model, messages, max_tokens, temperature, timeout)
+        content, usage = _chat_anthropic(base, key, model, messages, max_tokens, temperature, timeout)
+        if on_delta and content:
+            try:
+                on_delta(content, 'content')
+            except Exception:
+                pass
+        return content, usage
+    if on_delta:
+        return _chat_openai_stream(base, key, model, messages, max_tokens, json_mode,
+                                   temperature, timeout, on_delta)
     return _chat_openai(base, key, model, messages, max_tokens, json_mode, temperature, timeout)
+
+
+def _openai_usage(data, json_mode_used):
+    usage = (data or {}).get('usage') or {}
+    try:
+        msg = ((data or {}).get('choices') or [{}])[0].get('message') or {}
+    except Exception:
+        msg = {}
+    reasoning = msg.get('reasoning_content') or ''
+    return {'prompt_tokens': usage.get('prompt_tokens', 0),
+            'completion_tokens': usage.get('completion_tokens', 0),
+            'finish_reason': ((data or {}).get('choices') or [{}])[0].get('finish_reason'),
+            'json_mode_used': json_mode_used,
+            'reasoning_chars': len(reasoning or '')}
+
+
+def _chat_openai_stream(base, key, model, messages, max_tokens, json_mode, temperature,
+                        timeout, on_delta):
+    """Streaming OpenAI-compatible call. Falls back to a regular request if the
+    provider ignores `stream` or does not support response_format."""
+    url = base + '/chat/completions'
+    headers = {'Authorization': 'Bearer ' + key, 'Content-Type': 'application/json'}
+    base_body = {'model': model, 'messages': messages, 'temperature': temperature,
+                 'max_tokens': max_tokens, 'stream': True}
+    json_mode_used = bool(json_mode)
+
+    def parse_full(text):
+        try:
+            data = json.loads(text)
+            content = data['choices'][0]['message']['content']
+        except Exception:
+            raise AIError('返回格式异常：%s' % text[:400])
+        return content, _openai_usage(data, True)
+
+    def one(use_json_mode):
+        body = dict(base_body)
+        if use_json_mode:
+            body['response_format'] = {'type': 'json_object'}
+        parts = []
+        reasoning_parts = []
+        finish = None
+        usage = {}
+        saw_event = False
+        with httpx.Client(timeout=timeout) as c:
+            with c.stream('POST', url, headers=headers, json=body) as r:
+                if r.status_code == 400 and json_mode and use_json_mode:
+                    r.read()
+                    return None
+                if r.status_code != 200:
+                    err = r.read().decode('utf-8', 'replace')[:400]
+                    raise AIError('HTTP %s：%s' % (r.status_code, err))
+                ctype = (r.headers.get('content-type') or '').lower()
+                if 'text/event-stream' not in ctype:
+                    content, _u = parse_full(r.read().decode('utf-8', 'replace'))
+                    if content:
+                        on_delta(content, 'content')
+                    return content, {'prompt_tokens': _u['prompt_tokens'],
+                                     'completion_tokens': _u['completion_tokens'],
+                                     'finish_reason': _u['finish_reason'],
+                                     'json_mode_used': True,
+                                     'reasoning_chars': _u.get('reasoning_chars', 0)}
+                for line in r.iter_lines():
+                    line = (line or '').strip()
+                    if not line.startswith('data:'):
+                        continue
+                    payload = line[5:].strip()
+                    if payload == '[DONE]':
+                        break
+                    saw_event = True
+                    try:
+                        obj = json.loads(payload)
+                    except Exception:
+                        continue
+                    choice = (obj.get('choices') or [{}])[0]
+                    delta = choice.get('delta') or {}
+                    txt = delta.get('content') or ''
+                    reasoning = delta.get('reasoning_content') or ''
+                    if reasoning:
+                        reasoning_parts.append(reasoning)
+                        try:
+                            on_delta(reasoning, 'reasoning')
+                        except Exception:
+                            pass
+                    if txt:
+                        parts.append(txt)
+                        try:
+                            on_delta(txt, 'content')
+                        except Exception:
+                            pass
+                    if choice.get('finish_reason'):
+                        finish = choice['finish_reason']
+                    if obj.get('usage'):
+                        usage = obj['usage']
+        if not saw_event and not parts and not reasoning_parts:
+            return None
+        return ''.join(parts), {
+            'prompt_tokens': usage.get('prompt_tokens', 0),
+            'completion_tokens': usage.get('completion_tokens', 0),
+            'finish_reason': finish,
+            'json_mode_used': use_json_mode,
+            'reasoning_chars': sum(len(x) for x in reasoning_parts),
+        }
+
+    try:
+        result = one(json_mode)
+        if result is None:
+            json_mode_used = False
+            result = one(False)
+        if result is None:
+            # streaming not supported by this gateway: regular request fallback
+            content, u = _chat_openai(base, key, model, messages, max_tokens, False,
+                                      temperature, timeout)
+            if content:
+                try:
+                    on_delta(content, 'content')
+                except Exception:
+                    pass
+            u['json_mode_used'] = False
+            return content, u
+        content, usage = result
+        usage['json_mode_used'] = json_mode_used if usage.get('json_mode_used', True) else False
+        return content, usage
+    except httpx.HTTPError as e:
+        raise AIError('请求失败：%s' % e)
 
 
 def _chat_openai(base, key, model, messages, max_tokens, json_mode, temperature, timeout):

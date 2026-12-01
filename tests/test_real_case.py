@@ -51,7 +51,7 @@ def main():
         'title': 'OTA 强制升级不下载（真实日志测试）',
         'event_time': '2026-11-24 18:47:21',
         'time_type': 'pc',
-        'project': 'demo', 'module': 'OTA', 'version_text': 'SOC-1.1.5_MCU-1.1.1',
+        'project': 'demo', 'module': 'OTA', 'version_text': 'SOC-1.0.0_MCU-1.0.0',
         'symptom': desc or '真实日志：平台下发 0x8108 后未开始下载升级包',
         'grade': 'P1', 'output_mode': 'lite',
     }).json()

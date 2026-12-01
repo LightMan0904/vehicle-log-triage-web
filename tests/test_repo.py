@@ -23,7 +23,7 @@ try:
     os.makedirs(cdir)
     legacy = {
         'id': 'legacy-1', 'title': 'legacy case', 'event_time': '2026-01-01 10:00:00',
-        'time_type': 'pc', 'project': 'demo', 'module': 'ota', 'version': 'SOC-1.1.5',
+        'time_type': 'pc', 'project': 'demo', 'module': 'ota', 'version': 'SOC-1.0.0',
         'symptom': 'legacy symptom', 'grade': 'P1', 'owner': 'alice', 'status': 'done',
         'created_at': '2026-01-01 10:00:00', 'files': [], 'result': None,
     }
@@ -45,7 +45,7 @@ try:
 
     c = repo.get_case('legacy-1')
     assert c and c['title'] == 'legacy case'
-    assert isinstance(c['version'], int) and c.get('version_text') == 'SOC-1.1.5'
+    assert isinstance(c['version'], int) and c.get('version_text') == 'SOC-1.0.0'
     print('OK  旧版 version 字符串迁移为 version/version_text')
 
     c['title'] = 'edited'
