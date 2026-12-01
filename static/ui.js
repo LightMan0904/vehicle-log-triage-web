@@ -59,6 +59,19 @@
     'btn-ai-chat-files': '选择要补充/重新分析的文件',
     'btn-chat-locate': '定位方向正确，确认结论',
     'btn-chat-adjust': '方向不对，补充信息再分析',
+    'btn-bug-nav': '打开分析链路与工具（手机端）',
+    'btn-open-preprocess': '查看/调整时间窗并重新预处理',
+    'btn-open-files': '查看附件、追加日志、预览下载',
+    'btn-reprocess-stale': '附件或时间变化后重新预处理',
+    'btn-repreprocess': '按自定义时间窗重新预处理',
+    'btn-add-files': '给现有 BUG 追加日志附件',
+    'btn-edit-report': '编辑报告正文（不改变定界字段）',
+    'btn-print-report': '打印或另存为 PDF',
+    'btn-report-save': '保存报告正文修改',
+    'btn-report-print': '打印或另存为 PDF',
+    'btn-report-reset': '重新载入已保存的报告',
+    'btn-preview-edit': '编辑报告正文',
+    'btn-preview-print': '打印或另存为 PDF',
   };
 
   var tooltipEl = null;
@@ -130,9 +143,66 @@
   function bindTooltips() {
     document.addEventListener('mouseover', onEnter, true);
     document.addEventListener('mouseout', hideIfLeaving, true);
+    document.addEventListener('focusin', function (e) {
+      var el = e.target.closest ? e.target.closest('button') : null;
+      if (el) showTip(el);
+    }, true);
+    document.addEventListener('focusout', function (e) {
+      var el = e.target.closest ? e.target.closest('button') : null;
+      if (el) hideTip();
+    }, true);
     document.addEventListener('click', hideTip, true);
     document.addEventListener('scroll', hideTip, true);
     document.addEventListener('keydown', function (e) { if (e.key === 'Escape') hideTip(); });
+  }
+
+  /* ---------------- focus management (dialogs/drawers) ---------------- */
+  var focusStack = [];
+
+  function focusables(root) {
+    if (!root) return [];
+    var nodes = root.querySelectorAll(
+      'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), ' +
+      'textarea:not([disabled]), [tabindex]:not([tabindex="-1"])');
+    return Array.prototype.filter.call(nodes, function (el) {
+      return el.offsetParent !== null || el === document.activeElement;
+    });
+  }
+
+  function trapFocus(root, onClose) {
+    var previous = document.activeElement;
+    var layer = {
+      root: root,
+      onClose: onClose,
+      previous: previous,
+      keydown: function (e) {
+        if (focusStack[focusStack.length - 1] !== layer) return;
+        if (e.key === 'Escape') {
+          if (onClose) onClose();
+          return;
+        }
+        if (e.key !== 'Tab') return;
+        var list = focusables(root);
+        if (!list.length) return;
+        var first = list[0], last = list[list.length - 1];
+        if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
+        else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
+      },
+    };
+    document.addEventListener('keydown', layer.keydown, true);
+    focusStack.push(layer);
+    setTimeout(function () {
+      var list = focusables(root);
+      if (list.length) list[0].focus();
+    }, 30);
+    return function release() {
+      document.removeEventListener('keydown', layer.keydown, true);
+      var idx = focusStack.indexOf(layer);
+      if (idx >= 0) focusStack.splice(idx, 1);
+      if (previous && previous.isConnected && typeof previous.focus === 'function') {
+        try { previous.focus(); } catch (e) {}
+      }
+    };
   }
 
   /* ---------------- bottom-center toasts ---------------- */
@@ -153,6 +223,7 @@
     var el = document.createElement('div');
     el.className = 'toast toast-' + type;
     el.setAttribute('role', type === 'error' ? 'alert' : 'status');
+    el.setAttribute('aria-live', type === 'error' ? 'assertive' : 'polite');
     var icon = document.createElement('span');
     icon.className = 'toast-icon';
     icon.textContent = TOAST_ICONS[type] || TOAST_ICONS.info;
@@ -164,6 +235,7 @@
     var close = document.createElement('button');
     close.className = 'toast-close';
     close.setAttribute('data-tip', '关闭此提示');
+    close.setAttribute('aria-label', '关闭此提示');
     close.textContent = '×';
     close.onclick = function () { el.remove(); };
     el.appendChild(close);
@@ -189,6 +261,8 @@
       }
       var el = document.createElement('div');
       el.className = 'confirm-sheet' + (opts.danger ? ' danger' : '');
+      el.setAttribute('role', 'dialog');
+      el.setAttribute('aria-modal', 'true');
       var title = document.createElement('div');
       title.className = 'confirm-title';
       title.textContent = opts.title || '请确认';
@@ -211,7 +285,9 @@
       el.appendChild(row);
       stack.appendChild(el);
       setTimeout(function () { el.classList.add('show'); }, 10);
+      var releaseFocus = trapFocus(el, function () { finish(false); });
       function finish(v) {
+        releaseFocus();
         el.classList.remove('show');
         setTimeout(function () { el.remove(); }, 180);
         resolve(v);
@@ -227,6 +303,7 @@
   var drawerTitle = null;
   var drawerBody = null;
   var backdrop = null;
+  var drawerRelease = null;
 
   function ensureDrawer() {
     if (drawerEl) return;
@@ -246,7 +323,11 @@
     if (drawerTitle) drawerTitle.textContent = title || '';
     if (drawerBody) drawerBody.innerHTML = html || '';
     drawerEl.hidden = false;
+    drawerEl.setAttribute('role', 'dialog');
+    drawerEl.setAttribute('aria-modal', 'true');
     if (backdrop && window.innerWidth < 900) backdrop.hidden = false;
+    if (drawerRelease) drawerRelease();
+    drawerRelease = trapFocus(drawerEl, closeDrawer);
     requestAnimationFrame(function () { drawerEl.classList.add('show'); });
     return drawerBody;
   }
@@ -256,6 +337,7 @@
     if (!drawerEl) return;
     drawerEl.classList.remove('show');
     if (backdrop) backdrop.hidden = true;
+    if (drawerRelease) { drawerRelease(); drawerRelease = null; }
     setTimeout(function () {
       drawerEl.hidden = true;
       document.dispatchEvent(new CustomEvent('bugui:drawer-closed'));
@@ -369,6 +451,7 @@
     setShellMode: setShellMode,
     setActiveNav: setActiveNav,
     setRailEnabled: setRailEnabled,
+    trapFocus: trapFocus,
     BUTTON_TIPS: BUTTON_TIPS,
     bindTooltips: bindTooltips,
   };

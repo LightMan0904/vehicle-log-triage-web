@@ -412,6 +412,13 @@ def list_analyses(case_id):
             'SELECT data FROM analyses WHERE case_id=? ORDER BY started_at DESC', (case_id,))]
 
 
+def analyses_since(since):
+    """All analysis records started at/after ``since`` (canonical timestamp)."""
+    with _conn() as con:
+        return [_load(r['data']) for r in con.execute(
+            'SELECT data FROM analyses WHERE started_at>=? ORDER BY started_at ASC', (since,))]
+
+
 # ---------------- sessions ----------------
 def put_session(token, username, expires_at):
     with _lock, _conn() as con:

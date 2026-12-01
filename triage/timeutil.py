@@ -16,6 +16,8 @@ from datetime import datetime
 
 WINDOW_BEFORE_MIN = 2
 WINDOW_AFTER_MIN = 6
+WINDOW_BEFORE_MAX = 30
+WINDOW_AFTER_MAX = 120
 DEVICE_EXTRA_MIN = 10
 
 _CN_MAP = str.maketrans({
@@ -89,15 +91,27 @@ def canonical_event_time(value, default_date=None):
     return dt.strftime('%Y-%m-%d %H:%M:%S')
 
 
-def window_seconds(value, time_type='pc'):
-    """Return ``(start_seconds, end_seconds, label)`` or ``None`` for a bad time."""
+def window_seconds(value, time_type='pc', before_min=None, after_min=None):
+    """Return ``(start_seconds, end_seconds, label)`` or ``None`` for a bad time.
+
+    ``before_min``/``after_min`` override the default 2/6 minute window. They are
+    validated by the API layer; this function clamps defensively so a direct
+    caller cannot produce a negative or multi-day window.
+    """
     parsed = parse_event_time(value)
     if not parsed:
         return None
     dt = parsed[0]
     base = dt.hour * 3600 + dt.minute * 60 + dt.second
-    before = WINDOW_BEFORE_MIN * 60
-    after = WINDOW_AFTER_MIN * 60
+    try:
+        before_min = WINDOW_BEFORE_MIN if before_min is None else int(before_min)
+        after_min = WINDOW_AFTER_MIN if after_min is None else int(after_min)
+    except (TypeError, ValueError):
+        before_min, after_min = WINDOW_BEFORE_MIN, WINDOW_AFTER_MIN
+    before_min = max(1, min(WINDOW_BEFORE_MAX, before_min))
+    after_min = max(1, min(WINDOW_AFTER_MAX, after_min))
+    before = before_min * 60
+    after = after_min * 60
     if time_type == 'device':
         before += DEVICE_EXTRA_MIN * 60
         after += DEVICE_EXTRA_MIN * 60

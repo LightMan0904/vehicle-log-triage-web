@@ -4,9 +4,11 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>车载日志 BUG 定位台</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%232f6fed'/%3E%3Ctext x='32' y='42' font-size='26' text-anchor='middle' fill='white' font-family='Arial' font-weight='bold'%3EBUG%3C/text%3E%3C/svg%3E">
 <link rel="stylesheet" href="/static/style.css">
 </head>
 <body class="is-app">
+<a class="skip-link" href="#app">跳到主要内容</a>
 <header class="topbar">
   <a class="brand" href="#/">
     <span class="brand-mark">BUG</span>
@@ -14,8 +16,9 @@
   </a>
   <span class="sub">vehicle-log-triage · 测试视角（定界不定因）</span>
   <span class="grow"></span>
-  <input id="global-q" class="global-q" placeholder="搜索 BUG / 文档 / 附件" title="回车搜索（BUG、知识库文档、附件名）">
+  <input id="global-q" class="global-q" placeholder="搜索 BUG / 文档 / 附件" title="回车搜索（BUG、知识库文档、附件名）" aria-label="全局搜索">
   <a href="#/notifications" id="nav-notify" class="topbar-link" data-tip="查看通知（分析完成/失败/指派/评论）">通知 <span id="notify-badge" class="badge" style="display:none"></span></a>
+  <a href="#/settings" id="topbar-user" class="topbar-link" data-tip="账号设置" hidden>账号</a>
   <span id="userbox" class="muted"></span>
 </header>
 
@@ -37,12 +40,12 @@
     </div>
   </aside>
 
-  <main id="app"></main>
+  <main id="app" tabindex="-1"></main>
 
   <aside class="insight-rail" id="insight-rail" aria-label="分析上下文" hidden></aside>
 </div>
 
-<aside class="rail-drawer" id="rail-drawer" hidden aria-label="详情抽屉">
+<aside class="rail-drawer" id="rail-drawer" hidden aria-label="详情抽屉" aria-labelledby="rail-drawer-title">
   <div class="rail-drawer-head">
     <b id="rail-drawer-title">详情</b>
     <span class="grow"></span>
@@ -52,8 +55,8 @@
 </aside>
 <div class="drawer-backdrop" id="drawer-backdrop" hidden></div>
 
-<footer class="statusbar" id="statusbar"></footer>
-<div class="toast-stack" id="toast-stack"></div>
+<footer class="statusbar" id="statusbar" role="contentinfo"></footer>
+<div class="toast-stack" id="toast-stack" aria-live="polite" aria-atomic="false"></div>
 <div class="tooltip" id="tooltip" role="tooltip"></div>
 <div class="confirm-stack" id="confirm-stack"></div>
 <script src="/static/ui.js"></script>

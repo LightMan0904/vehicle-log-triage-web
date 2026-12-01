@@ -66,13 +66,25 @@ def main():
         assert legacy not in app, 'legacy analysis mode button still present: ' + legacy
     assert "body: JSON.stringify({})" in app, 'analyze request should not choose a profile'
 
+    # v1.1.4: mobile nav, a11y, report editing, upload progress, stale handling
+    assert 'btn-bug-nav' in app and 'mobile-only' in css and 'mobile-list' in css
+    assert "mobile-nav-item" in app and "openBugNavigate" in app
+    assert 'trapFocus' in ui and 'aria-modal' in ui and 'aria-live' in ui
+    assert "role=\\\"dialog\\\"" in ui or "setAttribute('role', 'dialog')" in ui
+    assert 'btn-edit-report' in app and 'report-editor' in css and 'printReport' in app
+    assert 'btn-add-files' in app and 'uploadWithProgress' in app and 'progress-bar' in css
+    assert 'preprocess-stale' in app and 'btn-repreprocess' in app and 'pre-window' not in app
+    assert 'window_before_min' in app and '/preprocess' in app
+    assert 'skip-link' in index and 'aria-label="全局搜索"' in index
+    assert 'btn-open-files' in app and 'btn-open-preprocess' in app
+
     # right rail chain + utilities
     for label in ('预处理', '时间线', '分层定界', '疑似机制', '待确认项', '交接单',
                   'token 用量', '知识库参考', '相似历史 BUG', '关联 BUG', '合并管理',
                   '历史分析', '评论', '动态', '附件'):
         assert label in app, 'missing right-rail section: ' + label
     assert 'rail-item' in css and 'rail-drawer' in css
-    print('OK  UI 契约：Shell/2秒提示/底部弹窗/BUG 文案/默认深度分析/右侧链路/工具入口')
+    print('OK  UI 契约：Shell/2秒提示/底部弹窗/BUG 文案/默认深度分析/右侧链路/工具入口/移动端/可访问性/报告编辑')
 
 
 if __name__ == '__main__':

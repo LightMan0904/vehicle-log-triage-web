@@ -122,8 +122,12 @@ def slice_text_file(path, start_s, end_s, limit=20000):
     return out, total, len(out)
 
 
-def window_from_case(case):
-    return timeutil.window_seconds(case.get('event_time') or '', case.get('time_type') or 'pc')
+def window_from_case(case, options=None):
+    pre = case.get('preprocess') or {}
+    opts = options if options is not None else (pre.get('options') or {})
+    return timeutil.window_seconds(
+        case.get('event_time') or '', case.get('time_type') or 'pc',
+        opts.get('window_before_min'), opts.get('window_after_min'))
 
 
 def _fmt_window(start_s, end_s):
@@ -156,11 +160,15 @@ def _detect_alignment(case, case_dir):
     return info
 
 
-def preprocess(case, settings, case_dir):
+def preprocess(case, settings, case_dir, options=None):
     """Convert RTF, slice logs, summarize pcap. Returns summary dict."""
     txt_dir = os.path.join(case_dir, 'txt')
     os.makedirs(txt_dir, exist_ok=True)
-    window = window_from_case(case)
+    window = window_from_case(case, options)
+    opts = {
+        'window_before_min': int((options or {}).get('window_before_min') or timeutil.WINDOW_BEFORE_MIN),
+        'window_after_min': int((options or {}).get('window_after_min') or timeutil.WINDOW_AFTER_MIN),
+    }
     if not window:
         raise PreprocessError(
             '问题时间格式无法识别（当前：%r）。请改成例如 “2026-11-24 18:47:21” 或 '
@@ -170,7 +178,7 @@ def preprocess(case, settings, case_dir):
     alignment = _detect_alignment(case, case_dir)
     offset = alignment['offset_seconds'] if (alignment.get('samples') or 0) >= 5 else 0
     results = {'window': win_label, 'files': [], 'warnings': [],
-               'alignment': alignment}
+               'alignment': alignment, 'options': opts}
 
     for f in case.get('files', []):
         name = f['name']

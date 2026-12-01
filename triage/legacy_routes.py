@@ -18,7 +18,7 @@ import threading
 import time
 import zipfile
 from collections import defaultdict
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, RedirectResponse, Response
@@ -576,6 +576,36 @@ def me(request: Request):
     username = require_user(request)
     users = load_users()
     return public_user(username, users.get(username, {}))
+
+
+@app.get('/api/me/usage')
+def my_usage(request: Request, days: int = 7):
+    username = require_user(request)
+    days = max(1, min(90, int(days or 7)))
+    start = datetime.now() - timedelta(days=days - 1)
+    since = start.strftime('%Y-%m-%d 00:00:00')
+    by_day = {}
+    for rec in repo.analyses_since(since):
+        if rec.get('created_by') != username:
+            continue
+        usage = rec.get('usage') or {}
+        day = str(rec.get('started_at') or '')[:10]
+        if not day:
+            continue
+        row = by_day.setdefault(day, {'date': day, 'prompt_tokens': 0, 'completion_tokens': 0,
+                                      'calls': 0, 'analyses': 0})
+        row['prompt_tokens'] += int(usage.get('prompt_tokens') or 0)
+        row['completion_tokens'] += int(usage.get('completion_tokens') or 0)
+        row['calls'] += int(usage.get('calls') or 0)
+        row['analyses'] += 1
+    days_list = []
+    for i in range(days):
+        day = (start + timedelta(days=i)).strftime('%Y-%m-%d')
+        days_list.append(by_day.get(day) or {'date': day, 'prompt_tokens': 0,
+                                             'completion_tokens': 0, 'calls': 0, 'analyses': 0})
+    totals = {k: sum(d[k] for d in days_list) for k in ('prompt_tokens', 'completion_tokens', 'calls', 'analyses')}
+    today = days_list[-1]
+    return {'days': days_list, 'totals': totals, 'today': today, 'provider': 'local'}
 
 
 @app.post('/api/me/settings')
@@ -1476,6 +1506,9 @@ async def update_case(cid: str, request: Request):
                 changed['assignee'] = target
                 c['assignee'] = target
         if changed:
+            if ('event_time' in changed or 'time_type' in changed) and c.get('preprocess'):
+                c['preprocess']['stale'] = True
+                changed['preprocess_stale'] = True
             add_event(c, username, 'update', fields=changed)
 
     updated = mutate_case(cid, fn)
@@ -1592,6 +1625,8 @@ async def upload(cid: str, req: Request, name: str):
     require_edit(case, username)
     if case.get('deleted_at'):
         raise HTTPException(400, 'BUG已删除')
+    if case.get('active_analysis') or case.get('status') in ('analyzing', 'preprocessing'):
+        raise HTTPException(409, '分析/预处理进行中，暂不能修改附件')
     if not name or '/' in name or '\\' in name or name in ('.', '..'):
         raise HTTPException(400, 'bad file name')
     files = case.get('files') or []
@@ -1625,6 +1660,8 @@ async def upload(cid: str, req: Request, name: str):
         c['files'] = [x for x in c.get('files') or [] if x['name'] != name]
         c['files'].append({'name': name, 'size': total, 'kind': kind,
                            'uploaded_by': username, 'uploaded_at': now_str()})
+        if c.get('preprocess'):
+            c['preprocess']['stale'] = True
         add_event(c, username, 'upload', file=name, size=total)
     result = mutate_case(cid, fn)
     audit(req, username, 'file_upload', 'case', cid, {'file': name, 'size': total})
@@ -1638,6 +1675,8 @@ def delete_file(cid: str, request: Request, name: str):
     require_edit(case, username)
     if case.get('deleted_at'):
         raise HTTPException(400, 'BUG已删除')
+    if case.get('active_analysis') or case.get('status') in ('analyzing', 'preprocessing'):
+        raise HTTPException(409, '分析/预处理进行中，暂不能修改附件')
     if not any(x['name'] == name for x in case.get('files') or []):
         raise HTTPException(404, '文件不存在')
     raw = os.path.join(case_dir(cid), 'raw', name)
@@ -1650,6 +1689,8 @@ def delete_file(cid: str, request: Request, name: str):
 
     def fn(c):
         c['files'] = [x for x in c.get('files') or [] if x['name'] != name]
+        if c.get('preprocess'):
+            c['preprocess']['stale'] = True
         add_event(c, username, 'delete_file', file=name)
     result = mutate_case(cid, fn)
     audit(request, username, 'file_delete', 'case', cid, {'file': name})
@@ -1775,22 +1816,55 @@ def get_events(cid: str, request: Request):
 
 
 # ---------------- preprocess / analysis ----------------
+def _parse_window_options(body):
+    """Validate optional preprocessing window overrides from the request body."""
+    if not isinstance(body, dict):
+        return {}
+    out = {}
+    for key, default, lo, hi, label in (
+            ('window_before_min', timeutil.WINDOW_BEFORE_MIN, 1, timeutil.WINDOW_BEFORE_MAX, '前'),
+            ('window_after_min', timeutil.WINDOW_AFTER_MIN, 1, timeutil.WINDOW_AFTER_MAX, '后')):
+        if key not in body or body[key] is None or body[key] == '':
+            out[key] = default
+            continue
+        val = body[key]
+        if isinstance(val, bool) or isinstance(val, float):
+            raise HTTPException(400, '%s分钟必须是整数' % label)
+        try:
+            num = int(str(val).strip())
+        except (TypeError, ValueError):
+            raise HTTPException(400, '%s分钟必须是整数' % label)
+        if str(val).strip() != str(num):
+            raise HTTPException(400, '%s分钟必须是整数' % label)
+        if num < lo or num > hi:
+            raise HTTPException(400, '%s分钟需在 %d~%d 之间' % (label, lo, hi))
+        out[key] = num
+    return out
+
+
 @app.post('/api/cases/{cid}/preprocess')
-def preprocess(cid: str, request: Request):
+async def preprocess(cid: str, request: Request):
     username = require_user(request)
     case = load_case(cid)
     require_edit(case, username)
     if case.get('deleted_at'):
         raise HTTPException(400, 'BUG已删除')
-    if case.get('status') == 'analyzing':
+    if case.get('status') == 'analyzing' or case.get('active_analysis'):
         raise HTTPException(409, '分析中不能重新预处理')
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    options = _parse_window_options(body if isinstance(body, dict) else {})
 
     def mark(c):
         c['status'] = 'preprocessing'
-        add_event(c, username, 'preprocess_start')
+        add_event(c, username, 'preprocess_start',
+                  window_before_min=options.get('window_before_min'),
+                  window_after_min=options.get('window_after_min'))
     case = mutate_case(cid, mark)
     try:
-        info = pipeline.preprocess(case, user_settings(username), case_dir(cid))
+        info = pipeline.preprocess(case, user_settings(username), case_dir(cid), options=options)
 
         def done(c):
             c['preprocess'] = info
@@ -1798,11 +1872,12 @@ def preprocess(cid: str, request: Request):
             c.setdefault('status_history', []).append(
                 {'from': 'preprocessing', 'to': 'preprocessed', 'by': username, 'at': now_str(), 'reason': '预处理完成'})
             add_event(c, username, 'preprocess_done', window=info.get('window'),
-                      evidence_chars=info.get('evidence_chars'), warnings=info.get('warnings') or [])
+                      evidence_chars=info.get('evidence_chars'), warnings=info.get('warnings') or [],
+                      options=info.get('options'))
         result = mutate_case(cid, done)
         audit(request, username, 'case_preprocess', 'case', cid,
               {'window': info.get('window'), 'evidence_chars': info.get('evidence_chars'),
-               'warnings': info.get('warnings') or []})
+               'warnings': info.get('warnings') or [], 'options': info.get('options')})
         return {'ok': True, 'preprocess': result.get('preprocess')}
     except Exception as e:
         def fail(c):
@@ -2018,6 +2093,8 @@ def _start_analysis(cid, username, profile=None, user_context='', chat_message_i
     if not pre.get('window'):
         raise HTTPException(400, '还没有有效的预处理结果，请先点「预处理」；'
                                 '若问题时间格式不规范，请先改正后重新预处理')
+    if pre.get('stale'):
+        raise HTTPException(409, '附件或问题时间已变化，请先重新预处理后再分析')
     file_infos = pre.get('files') or []
     has_lines = any((f.get('lines_in_window') or 0) > 0 for f in file_infos)
     has_pcap = any(f.get('kind') == 'pcap' for f in file_infos)
@@ -2222,7 +2299,8 @@ def build_report(cid: str, request: Request):
         md += '\n'.join('- %s（%s）：%s' % (m.get('at', ''), m.get('by', ''), m.get('content', ''))
                         for m in chats[-10:])
     report = {'md': md, 'generated_at': now_str(), 'generated_by': username,
-              'analysis_id': case.get('active_analysis') or ((case.get('analysis_ids') or [None])[-1])}
+              'analysis_id': case.get('active_analysis') or ((case.get('analysis_ids') or [None])[-1]),
+              'source_analysis_id': case.get('active_analysis') or ((case.get('analysis_ids') or [None])[-1])}
 
     def fn(c):
         c['report'] = report
@@ -2544,13 +2622,62 @@ def _render_report_md(case, source='effective'):
     return '\n'.join(lines)
 
 
+def _effective_report_md(case):
+    """Stored report (with chat supplements / manual edits) wins for effective source."""
+    report = case.get('report') or {}
+    if report.get('md'):
+        return report['md']
+    return _render_report_md(case, 'effective')
+
+
 @app.get('/api/cases/{cid}/report')
 def get_report(cid: str, request: Request, source: str = 'effective'):
     username = require_user(request)
     case = load_case(cid)
     require_view(case, username)
-    return PlainTextResponse(_render_report_md(case, source), media_type='text/markdown; charset=utf-8',
+    md = _render_report_md(case, source) if source == 'ai' else _effective_report_md(case)
+    return PlainTextResponse(md, media_type='text/markdown; charset=utf-8',
                              headers={'Content-Disposition': 'attachment; filename="report.md"'})
+
+
+@app.patch('/api/cases/{cid}/report')
+async def edit_report(cid: str, request: Request):
+    username = require_user(request)
+    case = load_case(cid)
+    require_edit(case, username)
+    if case.get('deleted_at'):
+        raise HTTPException(400, 'BUG 已删除')
+    if not case.get('located'):
+        raise HTTPException(409, '请先确认定位方向，再编辑报告')
+    report = case.get('report') or {}
+    if not report.get('md'):
+        raise HTTPException(409, '请先生成报告，再编辑')
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    md = str((body or {}).get('md') or '')
+    if not md.strip():
+        raise HTTPException(400, '报告内容不能为空')
+    if len(md) > 200000:
+        raise HTTPException(400, '报告内容过长（上限 200000 字符）')
+    base = (body or {}).get('base_generated_at')
+
+    def fn(c):
+        cur = c.get('report') or {}
+        if not cur.get('md'):
+            raise HTTPException(409, '报告已被清除，请重新生成')
+        if base and str(base) != str(cur.get('generated_at') or ''):
+            raise HTTPException(409, '报告已被重新生成，请刷新后再编辑')
+        cur['md'] = md
+        cur['edited_at'] = now_str()
+        cur['edited_by'] = username
+        c['report'] = cur
+        add_event(c, username, 'report_edited', chars=len(md))
+    updated = mutate_case(cid, fn)
+    audit(request, username, 'case_report_edit', 'case', cid,
+          {'chars': len(md), 'edited_at': (updated.get('report') or {}).get('edited_at')})
+    return {'ok': True, 'report': updated.get('report')}
 
 
 @app.get('/api/cases/{cid}/report.xlsx')
@@ -2662,7 +2789,8 @@ def export_batch_reports(request: Request, ids: str = '', source: str = 'effecti
             if not can_view_case(case, username):
                 skipped.append({'id': cid, 'reason': '无权限'})
                 continue
-            z.writestr('reports/%s-report.md' % cid, _render_report_md(case, source))
+            z.writestr('reports/%s-report.md' % cid,
+                       _effective_report_md(case) if source != 'ai' else _render_report_md(case, 'ai'))
             z.writestr('defects/%s-defect.csv' % cid, _defect_csv_bytes([defect_row(case, source)]))
             items.append({'id': cid, 'title': case.get('title') or '',
                           'status': case.get('status'), 'grade': case.get('grade'),

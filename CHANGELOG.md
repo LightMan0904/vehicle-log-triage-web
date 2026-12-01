@@ -1,5 +1,45 @@
 # 变更记录
 
+## v1.1.4 — 2026-12-01
+
+**工作流闭环 + 日常可用性（7 项：现有 BUG 附件/重预处理/报告编辑/移动端/可访问性/成本确认/CI）。**
+
+### 1) 现有 BUG 附件与预处理闭环
+- BUG 详情页可直接追加附件（多文件、拖拽选择、单文件进度/重试），不再只能重建 BUG；
+- 追加/删除附件、修改问题时间或时间口径后，自动把预处理标记为 **stale**，分析入口被 409 拒绝并提示重新预处理，避免静默使用旧证据；
+- 分析进行中禁止改附件/重预处理，避免证据与结果不一致；
+- 「预处理」抽屉新增自定义时间窗（前 1–30 分钟 / 后 1–120 分钟，默认 2/6，设备时间额外各加 10 分钟），可手动重跑；
+- 预处理结果保存 `options`，旧接口无 body 调用仍按默认 2/6 工作。
+
+### 2) 报告一致性与编辑/打印
+- `.md` 下载与批量报告 ZIP 优先使用已存储的 `case.report.md`，不再重新渲染导致丢失 AI 对话补充；
+- 新增 `PATCH /api/cases/{cid}/report` 报告正文编辑（乐观锁 `base_generated_at`，不改六字段/定界字段）；
+- 报告抽屉支持编辑、保存、重新载入、打印 / 浏览器另存 PDF；页面增加打印样式；
+- 新分析仍会重置定位确认与已生成报告。
+
+### 3) 移动端完整可用
+- BUG 详情新增「分析导航」按钮（≤980px），抽屉展示完整分析链路 + token/知识库/相似/关联/合并/历史/评论/动态/附件工具；
+- 列表在 ≤760px 改为卡片视图，避免宽表横向滚动；保留批量勾选与分页；
+- 附件/预处理/报告按钮在手机端自动换行。
+
+### 4) 可访问性
+- 确认面板/抽屉焦点陷阱、Esc 关闭、关闭后焦点回到触发元素；`role=dialog`/`aria-modal`；
+- toast 增加 `aria-live`（错误 assertive）；tooltip 支持键盘 focus/blur；新增 skip link 与 `:focus-visible` 焦点环；
+- 全局搜索增加 aria-label，页面结构补充 `main[tabindex]`。
+
+### 5) 分析前确认与用量
+- 点「深度分析」先弹出确认：证据字符、附件数、时间窗、模型、本 BUG 已用 tokens、近 7 天用量、预估调用上限；取消不产生分析；
+- 新增 `GET /api/me/usage?days=7`（1–90 天，只返回当前用户，按日聚合 prompt/completion/calls/analyses）。
+
+### 6) 上传进度
+- 新建 BUG 与现有 BUG 追加附件都改为 XHR 上传进度；失败可读错误、可重新选择文件；上传中禁用提交。
+
+### 7) 工程保障
+- 新增离线 CI 检查（`scripts/ci.ps1` / `scripts/ci.sh`：Python 编译、JS `node --check`、`python tests/run_all.py --unit-only`）与 GitHub Actions 模板 `ci/github-actions.yml`；
+- 说明：GitHub 对 `.github/workflows/*` 的推送要求 token 具有 `workflow` scope；当前发布 token 无该权限，因此仓库暂以模板 + 本地脚本提供 CI，具有权限的账号按 README 复制模板即可启用 Actions；
+- 新增 `test_preprocess_options.py`、`test_preprocess_device.py`、`test_case_workspace.py`、`test_report_edit.py`、`test_usage.py`；UI 契约扩展移动端/可访问性/报告编辑断言；
+- 全量回归 **34/34 通过**。
+
 ## v1.1.3 — 2026-12-01
 
 **界面重构 + BUG 工作台 + 分析体验升级（一个版本集中完成 7 项改动）。**

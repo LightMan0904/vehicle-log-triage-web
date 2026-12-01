@@ -535,6 +535,7 @@ async function loadCases() {
       + '<button id="btn-batch-defect">批量导出缺陷单</button>'
       + '<button id="btn-batch-reports">批量导出报告 ZIP</button></div>';
     let rows = '';
+    let cards = '';
     for (const c of data.items) {
       const open = '<a href="#/case/' + encodeURIComponent(c.id) + '">' + esc(c.title) + '</a>';
       const parts = String(c.event_time || '-').split(' ');
@@ -552,12 +553,27 @@ async function loadCases() {
             + (me.is_admin ? ' <button class="mini danger" data-hard="' + esc(c.id) + '" data-tip="彻底删除（不可恢复）">彻底删除</button>' : '')
           : '<a class="tag brand" href="#/case/' + encodeURIComponent(c.id) + '">打开</a>') + '</td>'
         + '</tr>';
+      cards += '<div class="mobile-case-card" data-case-card="' + esc(c.id) + '">'
+        + '<div class="row" style="gap:8px">'
+        + (st.trash ? '' : '<input type="checkbox" class="rowchk" value="' + esc(c.id) + '">')
+        + '<a class="mobile-case-title" href="#/case/' + encodeURIComponent(c.id) + '">' + esc(c.title) + '</a>'
+        + '<span class="grow"></span>' + statusTag(c.status) + '</div>'
+        + '<div class="muted" style="margin-top:4px">' + esc(c.project || '-') + ' / ' + esc(c.module || '-') + ' · '
+        + esc(c.grade || 'P1') + ' · ' + esc(c.assignee || c.owner || '-') + '</div>'
+        + '<div class="muted">' + esc(c.event_time || '-') + '</div>'
+        + '<div class="row" style="margin-top:6px">'
+        + (st.trash
+          ? '<button class="mini" data-restore="' + esc(c.id) + '" data-tip="从回收站恢复">恢复</button>'
+          : '<a class="mini" href="#/case/' + encodeURIComponent(c.id) + '">打开 BUG</a>')
+        + '</div></div>';
     }
     const pages = Math.max(1, Math.ceil(data.total / (data.page_size || 20)));
-    box.innerHTML = batchBar + '<table><thead><tr>'
+    box.innerHTML = batchBar
+      + '<div class="desktop-list"><table><thead><tr>'
       + (st.trash ? '' : '<th><input type="checkbox" id="chk-all"></th>')
       + '<th>问题时间</th><th>标题</th><th>项目 / 模块</th><th>分级</th><th>状态</th><th>指派</th><th>操作</th></tr></thead><tbody>'
-      + rows + '</tbody></table>'
+      + rows + '</tbody></table></div>'
+      + '<div class="mobile-list">' + cards + '</div>'
       + '<div class="row pager"><span class="muted">共 ' + data.total + ' 条 · 第 ' + data.page + '/' + pages + ' 页</span><span class="grow"></span>'
       + '<button id="pg-prev" data-tip="上一页" ' + (data.page <= 1 ? 'disabled' : '') + '>上一页</button>'
       + '<button id="pg-next" data-tip="下一页" ' + (data.page >= pages ? 'disabled' : '') + '>下一页</button></div>';
@@ -565,13 +581,13 @@ async function loadCases() {
     prev.onclick = () => { if (st.page > 1) { st.page--; loadCases(); } };
     next.onclick = () => { if (st.page < pages) { st.page++; loadCases(); } };
     if (!st.trash) {
-      const selIds = () => Array.from(box.querySelectorAll('.rowchk:checked')).map(x => x.value);
+      const selIds = () => Array.from(new Set(Array.from(box.querySelectorAll('.rowchk:checked')).map(x => x.value)));
       const updateCount = () => {
         const el = document.getElementById('sel-count');
         if (el) el.textContent = '已选 ' + selIds().length + ' 个';
       };
       const chkAll = document.getElementById('chk-all');
-      if (chkAll) chkAll.onchange = () => { box.querySelectorAll('.rowchk').forEach(x => x.checked = chkAll.checked); updateCount(); };
+      if (chkAll) chkAll.onchange = () => { box.querySelectorAll('.desktop-list .rowchk').forEach(x => x.checked = chkAll.checked); updateCount(); };
       box.querySelectorAll('.rowchk').forEach(x => x.onchange = updateCount);
       const batchResult = (r, label) => {
         const failed = r.results.filter(x => !x.ok);
@@ -736,15 +752,16 @@ function renderNew() {
       });
       for (let i = 0; i < files.length; i++) {
         hint.textContent = `上传文件 ${i + 1}/${files.length}：${files[i].name}`;
-        const r = await fetch('/api/cases/' + encodeURIComponent(c.id) + '/upload?name=' + encodeURIComponent(files[i].name),
-          { method: 'POST', body: files[i], headers: { 'Content-Type': 'application/octet-stream' } });
-        if (!r.ok) throw new Error('上传失败 ' + files[i].name);
+        await uploadWithProgress('/api/cases/' + encodeURIComponent(c.id) + '/upload?name=' + encodeURIComponent(files[i].name),
+          files[i], function (frac) {
+            hint.textContent = `上传文件 ${i + 1}/${files.length}：${files[i].name}（${Math.round(frac * 100)}%）`;
+          });
       }
       hint.textContent = '预处理中（RTF 转换 / 切片）…';
       await api('/api/cases/' + encodeURIComponent(c.id) + '/preprocess', { method: 'POST' });
       location.hash = '#/case/' + encodeURIComponent(c.id);
     } catch (e) {
-      toast('失败：' + e.message);
+      toast('失败：' + e.message, 'error');
       btn.disabled = false;
       hint.textContent = '';
     }
@@ -831,13 +848,17 @@ async function renderCase(id) {
         ${c.deleted_at ? ' · <span class="tag err">已删除</span>' : ''}</div>
     </div>
     <div class="case-actions">
+      <button id="btn-bug-nav" class="mobile-only" data-tip="打开分析链路与工具">分析导航</button>
       ${analyzing
         ? '<button id="btn-cancel" data-tip="停止当前分析">取消分析</button>'
         : (canEdit ? '<button class="primary" id="btn-ai" data-tip="开始深度分析（自动升级，耗时与 token 较多）">深度分析</button>' : '')}
+      ${canEdit ? '<button id="btn-open-preprocess" ' + (analyzing ? 'disabled' : '') + ' data-tip="查看/调整时间窗并重新预处理">预处理</button>' : ''}
+      <button id="btn-open-files" data-tip="查看附件、追加日志、预览下载">附件</button>
       ${canEdit ? '<button id="btn-edit" ' + (analyzing ? 'disabled' : '') + ' data-tip="编辑 BUG 基本信息">编辑</button>' : ''}
       ${canEdit ? '<button id="btn-more" data-tip="状态流转/指派/删除/人工定稿等更多操作">更多</button>' : ''}
     </div>
   </div>
+  ${(p.stale && !analyzing) ? '<div class="notice warn stale-banner" id="preprocess-stale">附件或问题时间已变化，当前预处理证据可能已过期。<span class="grow"></span><button class="mini" id="btn-reprocess-stale" data-tip="按当前附件重新预处理">立即重新预处理</button></div>' : ''}
   ${c.error ? '<div class="notice err">' + esc(c.error) + '</div>' : ''}
   ${c.merged_into ? '<div class="notice warn">该 BUG 已合并到 <a href="#/case/' + encodeURIComponent(c.merged_into) + '" data-case-title="' + esc(c.merged_into) + '">主 BUG</a></div>' : ''}
   <div id="analysis-console-wrap"></div>
@@ -848,6 +869,12 @@ async function renderCase(id) {
   <div id="legacy-sections" hidden>
     <div class="card" id="legacy-preprocess"><h2>预处理</h2>
       <div class="muted">时间窗：${esc(p.window || '未生成')} · 证据 ${p.evidence_chars || 0} 字符</div>
+      ${p.options ? '<div class="muted">自定义窗口：前 ' + esc(p.options.window_before_min) + ' 分钟 / 后 ' + esc(p.options.window_after_min) + ' 分钟（设备时间再自动各加 10 分钟）</div>' : '<div class="muted">默认窗口：前 2 分钟 / 后 6 分钟</div>'}
+      ${canEdit ? '<div class="preprocess-options">'
+        + '<label class="field"><span>问题时间前（分钟，1–30）</span><input id="pre-before" type="number" min="1" max="30" value="' + esc((p.options && p.options.window_before_min) || 2) + '"></label>'
+        + '<label class="field"><span>问题时间后（分钟，1–120）</span><input id="pre-after" type="number" min="1" max="120" value="' + esc((p.options && p.options.window_after_min) || 6) + '"></label>'
+        + '<button id="btn-repreprocess" data-tip="按设定时间窗重新切片并生成证据">重新预处理</button>'
+        + '</div><div class="muted" id="pre-msg"></div>' : ''}
       ${p.evidence_manifest && p.evidence_manifest.version
         ? '<div class="muted">证据引擎 ' + esc(p.evidence_manifest.version) + ' · 选入 ' + ((p.evidence_manifest.files || []).reduce((s, f) => s + (f.selected || 0), 0)) + ' 行</div>'
         : ''}
@@ -870,7 +897,9 @@ async function renderCase(id) {
     <div class="card" id="legacy-merge"><h2>合并管理</h2>${mergedRows}
       ${canEdit && !c.merged_into ? '<div class="row" style="margin-top:8px"><input id="merge-target" placeholder="输入要合并到当前 BUG 的 ID" style="width:320px"><button id="btn-merge-add" data-tip="把目标 BUG 合并到当前 BUG">合并到当前</button></div><div class="muted">合并后目标 BUG 默认从列表隐藏，数据/附件保留。</div>' : ''}</div>
     <div class="card" id="legacy-history"><h2>历史分析</h2>${analyses.length ? '<table><thead><tr><th>时间</th><th>模式</th><th>模型</th><th>状态</th><th>结论</th><th></th></tr></thead><tbody>' + anaRows + '</tbody></table>' : '<span class="muted">暂无分析记录</span>'}<div id="err-box" style="margin-top:12px"></div></div>
-    <div class="card" id="legacy-files"><h2>附件</h2>${files}<pre class="evidence" id="preview-box" style="display:none"></pre></div>
+    <div class="card" id="legacy-files"><h2>附件</h2>${files}
+      ${canEdit ? '<div class="row" style="margin-top:10px"><button class="mini" id="btn-add-files" ' + (analyzing ? 'disabled' : '') + ' data-tip="给现有 BUG 追加日志附件">追加附件</button><input type="file" id="case-file-input" multiple accept=".rtf,.log,.txt,.pcap,.cap,.pcapng" style="display:none" data-tip="选择日志文件"><span class="muted" id="upload-state"></span></div><div id="upload-progress" class="upload-progress" hidden></div><div class="muted">追加或删除附件后需要重新预处理，旧证据会标记为过期。</div>' : ''}
+      <pre class="evidence" id="preview-box" style="display:none"></pre></div>
     <div class="card" id="legacy-comments"><h2>评论</h2><div id="comments">${comments}</div>
       <div class="row" style="margin-top:10px"><input id="f-comment" placeholder="写评论…" style="flex:1"><button class="primary" id="btn-comment" data-tip="发表评论">发表</button></div></div>
     <div class="card" id="legacy-events"><h2>动态</h2>${events}</div>
@@ -985,10 +1014,13 @@ function bugReportHtml(c, result) {
       <div class="report-actions"><button class="primary" id="btn-build-report" data-tip="按当前定位生成分析报告">生成报告</button></div></div>`;
   }
   return `<div class="card report-panel" id="bug-report-card">
-    <div class="section-title"><h2>分析报告</h2><span class="tag ok">已生成</span></div>
-    <div class="muted">生成于 ${esc(c.report.generated_at || '')} · ${esc(c.report.generated_by || '')}</div>
+    <div class="section-title"><h2>分析报告</h2><span class="tag ok">已生成</span>${c.report.edited_at ? '<span class="tag warn">已人工编辑</span>' : ''}</div>
+    <div class="muted">生成于 ${esc(c.report.generated_at || '')} · ${esc(c.report.generated_by || '')}
+      ${c.report.edited_at ? ' · 编辑于 ' + esc(c.report.edited_at) + ' · ' + esc(c.report.edited_by || '') : ''}</div>
     <div class="report-actions">
       <button class="primary" id="btn-preview-report" data-tip="预览完整 Markdown 报告">预览报告</button>
+      <button class="mini" id="btn-edit-report" data-tip="编辑报告正文（不改变定界字段）">编辑报告</button>
+      <button class="mini" id="btn-print-report" data-tip="打印或用浏览器另存为 PDF">打印 / PDF</button>
       ${exports}
       <button class="mini" id="btn-rebuild-report" data-tip="重新生成报告（覆盖旧版本）">重新生成</button>
       <button class="mini" id="btn-undo-locate" data-tip="撤销定位确认，之后需重新确认">撤销确认</button>
@@ -1102,35 +1134,8 @@ function buildManualBox(ctx) {
 }
 
 function buildBugRail(ctx) {
-  const { c, analyses, result, p } = ctx;
-  const has = {
-    timeline: !!(result && (result.timeline || []).length),
-    layers: !!(result && (result.layers || []).length),
-    mechanism: !!(result && result.suspected_mechanism),
-    pending: !!(result && ((result.pending || []).length || (result.next_steps || []).length)),
-    handoff: !!(result && result.handoff),
-    preprocess: !!p.window,
-  };
-  const items = [
-    { id: 'preprocess', label: '预处理', state: has.preprocess ? 'done' : 'pending' },
-    { id: 'timeline', label: '时间线', state: has.timeline ? 'done' : 'pending' },
-    { id: 'layers', label: '分层定界', state: has.layers ? 'done' : 'pending' },
-    { id: 'mechanism', label: '疑似机制（待开发确认）', state: has.mechanism ? 'done' : 'pending' },
-    { id: 'pending', label: '待确认项', state: has.pending ? 'done' : 'pending' },
-    { id: 'handoff', label: '交接单', state: has.handoff ? 'done' : 'pending' },
-  ];
-  const tools = [
-    { id: 'usage', label: 'token 用量', icon: '∑' },
-    { id: 'knowledge', label: '知识库参考', icon: '书' },
-    { id: 'similar', label: '相似历史 BUG', icon: '似' },
-    { id: 'links', label: '关联 BUG', icon: '链' },
-    { id: 'merge', label: '合并管理', icon: '并' },
-    { id: 'history', label: '历史分析', icon: '史' },
-    { id: 'comments', label: '评论', icon: '评' },
-    { id: 'events', label: '动态', icon: '动' },
-    { id: 'files', label: '附件', icon: '附' },
-  ];
-  BUGUI.setInsightRail(items, tools, '分析链路');
+  const spec = bugRailSpec(ctx);
+  BUGUI.setInsightRail(spec.items, spec.tools, '分析链路');
   BUGUI.bindRailItems(function (key) { return bugRailContent(key, ctx); });
 }
 
@@ -1187,7 +1192,17 @@ function bindCaseActions(ctx, similarHtml, anaRows) {
   const { id, c, result, canEdit } = ctx;
   const appEl = app;
   const btnAi = document.getElementById('btn-ai');
-  if (btnAi) btnAi.onclick = () => runAnalyze(id);
+  if (btnAi) btnAi.onclick = () => analyzePrecheck(ctx);
+  const btnNav = document.getElementById('btn-bug-nav');
+  if (btnNav) btnNav.onclick = () => openBugNavigate(ctx);
+  const openPre = document.getElementById('btn-open-preprocess');
+  if (openPre) openPre.onclick = () => openPreprocessDrawer(ctx);
+  const openFiles = document.getElementById('btn-open-files');
+  if (openFiles) openFiles.onclick = () => {
+    const item = bugRailContent('files', ctx);
+    const body = BUGUI.openDrawer(item.title, item.html || '');
+    if (item.onOpen) item.onOpen(body);
+  };
   const btnCancel = document.getElementById('btn-cancel');
   if (btnCancel) btnCancel.onclick = async () => {
     try { await api('/api/cases/' + encodeURIComponent(id) + '/cancel', { method: 'POST' }); toast('已取消', 'warn'); renderCase(id); }
@@ -1197,6 +1212,16 @@ function bindCaseActions(ctx, similarHtml, anaRows) {
   if (editBtn) editBtn.onclick = () => renderEditPanel(c, id);
   const moreBtn = document.getElementById('btn-more');
   if (moreBtn) moreBtn.onclick = () => openMoreDrawer(ctx);
+  const staleBtn = document.getElementById('btn-reprocess-stale');
+  if (staleBtn) staleBtn.onclick = () => openPreprocessDrawer(ctx);
+  const reprocessBtn = document.getElementById('btn-repreprocess');
+  if (reprocessBtn) reprocessBtn.onclick = () => runRepreprocess(ctx);
+  const addFiles = document.getElementById('btn-add-files');
+  const caseFileInput = document.getElementById('case-file-input');
+  if (addFiles && caseFileInput) {
+    addFiles.onclick = () => caseFileInput.click();
+    caseFileInput.onchange = () => uploadCaseFiles(ctx, Array.from(caseFileInput.files || []));
+  }
 
   const evAll = document.getElementById('btn-ev-all');
   if (evAll) evAll.onclick = () => {
@@ -1218,7 +1243,18 @@ function bindCaseActions(ctx, similarHtml, anaRows) {
   const undoLocate = document.getElementById('btn-undo-locate');
   if (undoLocate) undoLocate.onclick = () => locateBug(ctx, false);
   const preview = document.getElementById('btn-preview-report');
-  if (preview) preview.onclick = () => { if (c.report && c.report.md) BUGUI.openDrawer('分析报告预览', '<div class="md">' + md(c.report.md) + '</div>'); };
+  if (preview) preview.onclick = () => {
+    if (!(c.report && c.report.md)) return;
+    const body = BUGUI.openDrawer('分析报告预览', '<div class="row" style="margin-bottom:10px"><button class="mini" id="btn-preview-edit" data-tip="编辑报告正文">编辑</button><button class="mini" id="btn-preview-print" data-tip="打印或另存 PDF">打印 / PDF</button></div><div class="md">' + md(c.report.md) + '</div>');
+    const pe = body && body.querySelector('#btn-preview-edit');
+    if (pe) pe.onclick = () => openReportEditor(ctx);
+    const pp = body && body.querySelector('#btn-preview-print');
+    if (pp) pp.onclick = () => printReport(c);
+  };
+  const editReport = document.getElementById('btn-edit-report');
+  if (editReport) editReport.onclick = () => openReportEditor(ctx);
+  const printReportBtn = document.getElementById('btn-print-report');
+  if (printReportBtn) printReportBtn.onclick = () => printReport(c);
   ['btn-md', 'btn-xlsx', 'btn-defect'].forEach(function (bid) {
     const b = document.getElementById(bid);
     if (!b) return;
@@ -1312,6 +1348,223 @@ function bindCaseActions(ctx, similarHtml, anaRows) {
   app.querySelectorAll('[data-case-title]').forEach(el => {
     api('/api/cases/' + encodeURIComponent(el.dataset.caseTitle)).then(x => { if (el) el.textContent = x.title || el.dataset.caseTitle; }).catch(() => {});
   });
+}
+
+function uploadWithProgress(url, file, onProgress) {
+  return new Promise(function (resolve, reject) {
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', url, true);
+    xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+    xhr.upload.onprogress = function (e) {
+      if (e.lengthComputable && onProgress) onProgress(e.loaded / e.total, e.loaded, e.total);
+    };
+    xhr.onload = function () {
+      let data = null;
+      try { data = JSON.parse(xhr.responseText || 'null'); } catch (e) {}
+      if (xhr.status >= 200 && xhr.status < 300) resolve(data);
+      else reject(new Error((data && (data.detail || data.error)) || ('上传失败 HTTP ' + xhr.status)));
+    };
+    xhr.onerror = function () { reject(new Error('网络错误，上传失败')); };
+    xhr.send(file);
+  });
+}
+
+async function uploadCaseFiles(ctx, files) {
+  if (!files.length) return;
+  if (ctx.analyzing) { toast('分析进行中，暂不能修改附件', 'warn'); return; }
+  const panel = document.getElementById('upload-progress');
+  const state = document.getElementById('upload-state');
+  const input = document.getElementById('case-file-input');
+  const btn = document.getElementById('btn-add-files');
+  if (btn) btn.disabled = true;
+  if (panel) panel.hidden = false;
+  try {
+    for (let i = 0; i < files.length; i++) {
+      const f = files[i];
+      if (state) state.textContent = '上传 ' + (i + 1) + '/' + files.length + '：' + f.name;
+      if (panel) panel.innerHTML = '<span class="muted">' + esc(f.name) + '</span><div class="progress-bar"><i style="width:0%"></i></div><span class="muted">0%</span>';
+      await uploadWithProgress('/api/cases/' + encodeURIComponent(ctx.id) + '/upload?name=' + encodeURIComponent(f.name), f,
+        function (frac) {
+          if (!panel) return;
+          const bar = panel.querySelector('.progress-bar i');
+          const pct = panel.querySelector('span.muted:last-child');
+          if (bar) bar.style.width = Math.round(frac * 100) + '%';
+          if (pct) pct.textContent = Math.round(frac * 100) + '%';
+        });
+    }
+    toast('附件已上传，需要重新预处理后才进入分析', 'success');
+    BUGUI.closeDrawer();
+    renderCase(ctx.id);
+  } catch (e) {
+    toast(e.message, 'error');
+    if (state) state.textContent = '上传失败：' + e.message;
+    if (btn) btn.disabled = false;
+  } finally {
+    if (input) input.value = '';
+  }
+}
+
+function openPreprocessDrawer(ctx) {
+  const item = bugRailContent('preprocess', ctx);
+  if (!item) return;
+  const body = BUGUI.openDrawer(item.title, item.html || '');
+  if (item.onOpen) item.onOpen(body);
+}
+
+async function runRepreprocess(ctx) {
+  const before = document.getElementById('pre-before');
+  const after = document.getElementById('pre-after');
+  const msg = document.getElementById('pre-msg');
+  const btn = document.getElementById('btn-repreprocess');
+  const b = before ? parseInt(before.value, 10) : 2;
+  const a = after ? parseInt(after.value, 10) : 6;
+  if (!Number.isInteger(b) || b < 1 || b > 30 || !Number.isInteger(a) || a < 1 || a > 120) {
+    toast('时间窗范围：前 1–30 分钟，后 1–120 分钟', 'warn');
+    return;
+  }
+  if (btn) btn.disabled = true;
+  if (msg) msg.textContent = '预处理中…';
+  try {
+    await api('/api/cases/' + encodeURIComponent(ctx.id) + '/preprocess', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ window_before_min: b, window_after_min: a }),
+    });
+    toast('预处理完成，证据已更新', 'success');
+    BUGUI.closeDrawer();
+    renderCase(ctx.id);
+  } catch (e) {
+    if (msg) msg.textContent = '失败：' + e.message;
+    toast(e.message, 'error');
+    if (btn) btn.disabled = false;
+  }
+}
+
+function openReportEditor(ctx) {
+  const c = ctx.c;
+  if (!(c.report && c.report.md)) { toast('请先生成报告', 'warn'); return; }
+  const body = BUGUI.openDrawer('编辑分析报告', `
+    <div class="muted" style="margin-bottom:8px">只修改报告正文，不改变分层定界/六字段数据；保存后导出 .md 与批量 ZIP 都会使用此版本。</div>
+    <textarea id="report-md" class="report-editor" spellcheck="false">${esc(c.report.md)}</textarea>
+    <div class="row" style="margin-top:10px">
+      <button class="primary" id="btn-report-save" data-tip="保存报告正文修改">保存</button>
+      <button id="btn-report-print" data-tip="打印或另存为 PDF">打印 / PDF</button>
+      <button id="btn-report-reset" data-tip="放弃当前修改并重新加载">重新载入</button>
+      <span class="muted" id="report-msg"></span>
+    </div>`);
+  const ta = body.querySelector('#report-md');
+  const msg = body.querySelector('#report-msg');
+  body.querySelector('#btn-report-save').onclick = async () => {
+    const mdText = (ta.value || '').trim();
+    if (!mdText) { toast('报告内容不能为空', 'warn'); return; }
+    const btn = body.querySelector('#btn-report-save');
+    btn.disabled = true;
+    try {
+      await api('/api/cases/' + encodeURIComponent(ctx.id) + '/report', {
+        method: 'PATCH', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ md: mdText, base_generated_at: c.report.generated_at }),
+      });
+      toast('报告已保存', 'success');
+      BUGUI.closeDrawer();
+      renderCase(ctx.id);
+    } catch (e) {
+      msg.textContent = '保存失败：' + e.message;
+      toast(e.message, 'error');
+      btn.disabled = false;
+    }
+  };
+  body.querySelector('#btn-report-print').onclick = () => printReport({ report: { md: ta.value } });
+  body.querySelector('#btn-report-reset').onclick = () => { ta.value = c.report.md; if (msg) msg.textContent = ''; };
+}
+
+function printReport(c) {
+  const text = (c.report && c.report.md) || '';
+  if (!text) { toast('还没有可打印的报告', 'warn'); return; }
+  const w = window.open('', '_blank');
+  if (!w) { toast('浏览器拦截了打印窗口，请允许弹窗', 'warn'); return; }
+  w.document.write('<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>分析报告</title>'
+    + '<style>body{font-family:"Microsoft YaHei",sans-serif;color:#1f2329;line-height:1.7;max-width:820px;margin:28px auto;padding:0 20px}'
+    + 'h1{font-size:20px}h2{font-size:16px;border-bottom:1px solid #e3e6ea;padding-bottom:4px;margin-top:22px}'
+    + 'pre{background:#f6f8fa;padding:10px;white-space:pre-wrap}table{border-collapse:collapse;width:100%}td,th{border:1px solid #e3e6ea;padding:6px 8px}</style>'
+    + '</head><body>' + md(text) + '</body></html>');
+  w.document.close();
+  setTimeout(function () { try { w.focus(); w.print(); } catch (e) {} }, 350);
+}
+
+async function analyzePrecheck(ctx) {
+  const p = ctx.p || {};
+  if (!p.window) {
+    if (await confirmSheet({ title: '还没有有效预处理', message: '请先预处理日志，再开始分析。', okText: '去预处理' })) openPreprocessDrawer(ctx);
+    return;
+  }
+  if (p.stale) {
+    if (await confirmSheet({ title: '预处理已过期', message: '附件或问题时间已变化，需要先重新预处理。', okText: '去重新预处理' })) openPreprocessDrawer(ctx);
+    return;
+  }
+  let usage = null;
+  try { usage = await api('/api/me/usage?days=7'); } catch (e) {}
+  const total = usage ? usage.totals : null;
+  const msg = [
+    '证据：' + (p.evidence_chars || 0) + ' 字符，附件 ' + (ctx.c.files || []).length + ' 个',
+    '时间窗：' + (p.window || '-'),
+    '模型：' + (me.model || '当前配置'),
+    '本 BUG 已用：' + ((ctx.u.prompt_tokens || 0) + (ctx.u.completion_tokens || 0)) + ' tokens',
+    total ? ('近 7 天用量：' + total.analyses + ' 次分析 / ' + (total.prompt_tokens + total.completion_tokens) + ' tokens') : '',
+    '分析为深度模式（最多 12 次模型调用、900 秒超时），会消耗较多 token。',
+  ].filter(Boolean).join('\n');
+  if (await confirmSheet({ title: '开始深度分析？', message: msg, okText: '开始分析' })) runAnalyze(ctx.id);
+}
+
+function openBugNavigate(ctx) {
+  const spec = bugRailSpec(ctx);
+  const chain = spec.items.map(function (it) {
+    return '<button class="mobile-nav-item" data-nav-key="' + esc(it.id) + '" data-tip="打开：' + esc(it.label) + '"><span>' + esc(it.label) + '</span><span class="tag">' + esc(it.state || '') + '</span></button>';
+  }).join('');
+  const tools = spec.tools.map(function (t) {
+    return '<button class="mobile-nav-item" data-nav-key="' + esc(t.id) + '" data-tip="打开：' + esc(t.label) + '"><span>' + esc(t.label) + '</span><span class="muted">' + esc(t.icon || '') + '</span></button>';
+  }).join('');
+  const body = BUGUI.openDrawer('分析导航', '<h3>分析链路</h3><div class="mobile-nav-list">' + chain + '</div>'
+    + '<h3 style="margin-top:16px">工具与资料</h3><div class="mobile-nav-list">' + tools + '</div>');
+  body.querySelectorAll('[data-nav-key]').forEach(function (b) {
+    b.onclick = function () {
+      const item = bugRailContent(b.dataset.navKey, ctx);
+      if (!item) return;
+      const b2 = BUGUI.openDrawer(item.title, item.html || '');
+      if (item.onOpen) item.onOpen(b2);
+    };
+  });
+}
+
+function bugRailSpec(ctx) {
+  const { c, result, p } = ctx;
+  const has = {
+    timeline: !!(result && (result.timeline || []).length),
+    layers: !!(result && (result.layers || []).length),
+    mechanism: !!(result && result.suspected_mechanism),
+    pending: !!(result && ((result.pending || []).length || (result.next_steps || []).length)),
+    handoff: !!(result && result.handoff),
+    preprocess: !!p.window,
+  };
+  return {
+    items: [
+      { id: 'preprocess', label: '预处理', state: has.preprocess ? 'done' : 'pending' },
+      { id: 'timeline', label: '时间线', state: has.timeline ? 'done' : 'pending' },
+      { id: 'layers', label: '分层定界', state: has.layers ? 'done' : 'pending' },
+      { id: 'mechanism', label: '疑似机制（待开发确认）', state: has.mechanism ? 'done' : 'pending' },
+      { id: 'pending', label: '待确认项', state: has.pending ? 'done' : 'pending' },
+      { id: 'handoff', label: '交接单', state: has.handoff ? 'done' : 'pending' },
+    ],
+    tools: [
+      { id: 'usage', label: 'token 用量', icon: '∑' },
+      { id: 'knowledge', label: '知识库参考', icon: '书' },
+      { id: 'similar', label: '相似历史 BUG', icon: '似' },
+      { id: 'links', label: '关联 BUG', icon: '链' },
+      { id: 'merge', label: '合并管理', icon: '并' },
+      { id: 'history', label: '历史分析', icon: '史' },
+      { id: 'comments', label: '评论', icon: '评' },
+      { id: 'events', label: '动态', icon: '动' },
+      { id: 'files', label: '附件', icon: '附' },
+    ],
+  };
 }
 
 function bindCoreButtons(ctx) {
@@ -1452,9 +1705,11 @@ async function runAnalyze(id) {
     renderCase(id);
   } catch (e) {
     toast(e.message, 'error');
-    if (/预处理|时间窗|窗口内|窗口/.test(e.message)
-        && await confirmSheet({ title: '预处理无效', message: '当前预处理结果无效，是否重新预处理后分析？', okText: '重新预处理' })) {
-      reprocessAndAnalyze(id);
+    if (/预处理|时间窗|窗口内|窗口|附件|问题时间/.test(e.message)
+        && await confirmSheet({ title: '预处理需要更新', message: '当前预处理结果无效或已过期，是否打开预处理设置？', okText: '去预处理' })) {
+      const ctx = window._bugCtx;
+      if (ctx) openPreprocessDrawer(ctx);
+      else reprocessAndAnalyze(id);
     }
   }
 }
